@@ -326,12 +326,12 @@ extern "C" bool launcher_game_ready(const char *root) {
 // with letters outside it, Greek or Cyrillic say, can come back with '?' and the file is never written.)
 static std::wstring prepared_dir(void) {
     const wchar_t *data = _wgetenv(L"RECOMPLAUNCHER_DATA");
-    return data && *data ? std::wstring(data) + L"\\setup" : L"";
+    return data && *data ? std::wstring(data) + L"/setup" : L"";
 }
-static void prepared_remove(const std::wstring &dir) { _wremove((dir + L"\\game-files.txt").c_str()); }
+static void prepared_remove(const std::wstring &dir) { _wremove((dir + L"/game-files.txt").c_str()); }
 static FILE *prepared_create(const std::wstring &dir) {
     _wmkdir(dir.c_str());
-    return _wfopen((dir + L"\\game-files.txt").c_str(), L"w");
+    return _wfopen((dir + L"/game-files.txt").c_str(), L"w");
 }
 #else
 static std::string prepared_dir(void) {
