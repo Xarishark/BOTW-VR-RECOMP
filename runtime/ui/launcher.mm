@@ -317,41 +317,17 @@ extern "C" bool launcher_game_ready(const char *root) {
     return check_game_files(root).empty();
 }
 
-// RecompLauncher's prepare.done (recomplauncher.json): a file in its data folder (RECOMPLAUNCHER_DATA) that says the
-// game files are set up. The game files stay where they always are (extracted/ in the data root: the game's folder on
-// Windows, ~/.local/share/savagewind on Linux); this file is in the same place on both. Removed before a setup starts
-// and written once it worked, so a setup cut short never looks finished. No folder: not started by RecompLauncher.
-#ifdef _WIN32
-// (Windows: the folder as Windows has it, in UTF-16. A narrow getenv() gives it in the code page, where a user name
-// with letters outside it, Greek or Cyrillic say, can come back with '?' and the file is never written.)
-static std::wstring prepared_dir(void) {
-    const wchar_t *data = _wgetenv(L"RECOMPLAUNCHER_DATA");
-    return data && *data ? std::wstring(data) + L"/setup" : L"";
-}
-static void prepared_remove(const std::wstring &dir) { _wremove((dir + L"/game-files.txt").c_str()); }
-static FILE *prepared_create(const std::wstring &dir) {
-    _wmkdir(dir.c_str());
-    return _wfopen((dir + L"/game-files.txt").c_str(), L"w");
-}
-#else
-static std::string prepared_dir(void) {
-    const char *data = getenv("RECOMPLAUNCHER_DATA");
-    return data && *data ? std::string(data) + "/setup" : "";
-}
-static void prepared_remove(const std::string &dir) { remove((dir + "/game-files.txt").c_str()); }
-static FILE *prepared_create(const std::string &dir) {
-    mkdir(dir.c_str(), 0755);
-    return fopen((dir + "/game-files.txt").c_str(), "w");
-}
-#endif
-
+// RecompLauncher's prepare.done (recomplauncher.json): game-files.txt in the data root, which is RecompLauncher's data
+// folder for the game then ({data}, runtime/paths.h), beside extracted/. It says the game files are set up: removed
+// before a setup starts and written once it worked, so a setup cut short never looks finished, and Delete game files
+// removes it too. Only when RecompLauncher started this (RECOMPLAUNCHER_DATA set).
 static void mark_prepared(const std::string &root, bool ready) {
-    auto dir = prepared_dir();
-    if (dir.empty()) return;
-    prepared_remove(dir);
+    if (!plat_launcher_data()) return;
+    std::string f = std::string(rt_data_root()) + "/game-files.txt";
+    remove(f.c_str());
     if (!ready) return;
     bool abs = !root.empty() && (root[0] == '/' || (root.size() > 1 && root[1] == ':'));
-    if (FILE *o = prepared_create(dir)) {  // (what set up, and where: for a person reading it)
+    if (FILE *o = fopen(f.c_str(), "w")) {  // (what set up, and where: for a person reading it)
         fprintf(o, "%s\n%s\n", APP_VERSION, (abs ? root : std::string(rt_data_root()) + "/" + root).c_str());
         fclose(o);
     }
