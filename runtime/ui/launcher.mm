@@ -317,6 +317,54 @@ extern "C" bool launcher_game_ready(const char *root) {
     return check_game_files(root).empty();
 }
 
+// RecompLauncher's prepare.done (recomplauncher.json): a file in its data folder (RECOMPLAUNCHER_DATA) that says the
+// game files are set up. The game files stay where they always are (extracted/ in the data root: the game's folder on
+// Windows, ~/.local/share/savagewind on Linux); this file is in the same place on both. Removed before a setup starts
+// and written once it worked, so a setup cut short never looks finished. No folder: not started by RecompLauncher.
+#ifdef _WIN32
+// (Windows: the folder as Windows has it, in UTF-16. A narrow getenv() gives it in the code page, where a user name
+// with letters outside it, Greek or Cyrillic say, can come back with '?' and the file is never written.)
+static std::wstring prepared_dir(void) {
+    const wchar_t *data = _wgetenv(L"RECOMPLAUNCHER_DATA");
+    return data && *data ? std::wstring(data) + L"\\setup" : L"";
+}
+static void prepared_remove(const std::wstring &dir) { _wremove((dir + L"\\game-files.txt").c_str()); }
+static FILE *prepared_create(const std::wstring &dir) {
+    _wmkdir(dir.c_str());
+    return _wfopen((dir + L"\\game-files.txt").c_str(), L"w");
+}
+#else
+static std::string prepared_dir(void) {
+    const char *data = getenv("RECOMPLAUNCHER_DATA");
+    return data && *data ? std::string(data) + "/setup" : "";
+}
+static void prepared_remove(const std::string &dir) { remove((dir + "/game-files.txt").c_str()); }
+static FILE *prepared_create(const std::string &dir) {
+    mkdir(dir.c_str(), 0755);
+    return fopen((dir + "/game-files.txt").c_str(), "w");
+}
+#endif
+
+static void mark_prepared(const std::string &root, bool ready) {
+    auto dir = prepared_dir();
+    if (dir.empty()) return;
+    prepared_remove(dir);
+    if (!ready) return;
+    bool abs = !root.empty() && (root[0] == '/' || (root.size() > 1 && root[1] == ':'));
+    if (FILE *o = prepared_create(dir)) {  // (what set up, and where: for a person reading it)
+        fprintf(o, "%s\n%s\n", APP_VERSION, (abs ? root : std::string(rt_data_root()) + "/" + root).c_str());
+        fclose(o);
+    }
+}
+
+// What Delete game files does, wherever it's pressed (runtime/paths.c: only what the setup made). RecompLauncher's file
+// goes with them, so RecompLauncher sets the game up again rather than the game opening on its own setup page.
+static bool remove_game_files(const std::string &root) {
+    bool ok = rt_remove_game_files(root.c_str());
+    if (!check_game_files(root).empty()) mark_prepared(root, false);
+    return ok;
+}
+
 #ifdef __APPLE__
 // (runtime/main.c) macOS: Option held while the app opens asks for the configuration screen - what "Savage Wind
 // Configuration.exe" is on Windows and the desktop entry's action on Linux. The Mac way (as Photos or Steam ask for
@@ -1255,11 +1303,12 @@ extern "C" int launcher_status_cli(const char *root, bool json) {
 extern "C" int launcher_delete_cli(const char *root) {
     struct stat st;
     if (stat(root, &st) != 0) {
+        mark_prepared(root, false);
         fprintf(cli_out, "No game files to delete.\n");
         return 0;
     }
     double gb = rt_game_files_size(root) / 1e9;
-    bool ok = rt_remove_game_files(root);
+    bool ok = remove_game_files(root);
     fprintf(cli_out, ok ? "Deleted the game files (%.1f GB).\n" : "The game files couldn't be deleted (%.1f GB).\n", gb);
     return ok ? 0 : 1;
 }
@@ -1670,7 +1719,7 @@ static void prelaunch_tab(float sc) {
         ImGui::Spacing();
         if (ImGui::Button(tr("Delete"), ImVec2(220 * sc, 0))) {
             g_file_size.invalidate();
-            bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
+            bool ok = remove_game_files(g_root);  // (runtime/paths.c: only what the extraction made)
             set_job(ok ? "Game files deleted." : "Could not delete the game files (not in Savage Wind's data folder?).", !ok);
             g_files_deleted = true;
             ImGui::CloseCurrentPopup();
@@ -1873,46 +1922,6 @@ extern "C" void boot_splash_close(void) {
 }
 #endif
 
-// RecompLauncher's prepare.done (recomplauncher.json): a file in its data folder (RECOMPLAUNCHER_DATA) that says the
-// game files are set up. The game files stay where they always are (extracted/ in the data root: the game's folder on
-// Windows, ~/.local/share/savagewind on Linux); this file is in the same place on both. Removed before a setup starts
-// and written once it worked, so a setup cut short never looks finished. No folder: not started by RecompLauncher.
-#ifdef _WIN32
-// (Windows: the folder as Windows has it, in UTF-16. A narrow getenv() gives it in the code page, where a user name
-// with letters outside it, Greek or Cyrillic say, can come back with '?' and the file is never written.)
-static std::wstring prepared_dir(void) {
-    const wchar_t *data = _wgetenv(L"RECOMPLAUNCHER_DATA");
-    return data && *data ? std::wstring(data) + L"\\setup" : L"";
-}
-static void prepared_remove(const std::wstring &dir) { _wremove((dir + L"\\game-files.txt").c_str()); }
-static FILE *prepared_create(const std::wstring &dir) {
-    _wmkdir(dir.c_str());
-    return _wfopen((dir + L"\\game-files.txt").c_str(), L"w");
-}
-#else
-static std::string prepared_dir(void) {
-    const char *data = getenv("RECOMPLAUNCHER_DATA");
-    return data && *data ? std::string(data) + "/setup" : "";
-}
-static void prepared_remove(const std::string &dir) { remove((dir + "/game-files.txt").c_str()); }
-static FILE *prepared_create(const std::string &dir) {
-    mkdir(dir.c_str(), 0755);
-    return fopen((dir + "/game-files.txt").c_str(), "w");
-}
-#endif
-
-static void mark_prepared(const std::string &root, bool ready) {
-    auto dir = prepared_dir();
-    if (dir.empty()) return;
-    prepared_remove(dir);
-    if (!ready) return;
-    bool abs = !root.empty() && (root[0] == '/' || (root.size() > 1 && root[1] == ':'));
-    if (FILE *o = prepared_create(dir)) {  // (what set up, and where: for a person reading it)
-        fprintf(o, "%s\n%s\n", APP_VERSION, (abs ? root : std::string(rt_data_root()) + "/" + root).c_str());
-        fclose(o);
-    }
-}
-
 // (runtime/main.c) --prepare [--game <folder>]: what Set up game files does on the start screen, without a window, for
 // a launcher that brings the player's copy. One "progress <0-1> <step>" line each time the step or the bar moves (the
 // shader pipelines need a window and are left out: they compile when first drawn). 0: the game files are ready.
@@ -2090,7 +2099,7 @@ extern "C" void launcher_run(const char *root, int mode) {
     }
     if (getenv("SAVAGEWIND_LAUNCHER_DELETE")) {  // (test) what DELETE GAME FILES does, logged; then the start screen
         double gb = rt_game_files_size(g_root.c_str()) / 1e9;
-        bool ok = rt_remove_game_files(g_root.c_str());
+        bool ok = remove_game_files(g_root);
         status = check_game_files(g_root);
         refresh_dlc();
         fprintf(stderr, "[launcher] delete %.1f GB: %s -> %s\n", gb, ok ? "ok" : "refused", status.c_str());
@@ -2473,7 +2482,7 @@ extern "C" void launcher_run(const char *root, int mode) {
                     } else {
                         if (opt_action("Yes, delete them", gb, "Deletes the extracted game files now.", true)) {
                             g_file_size.invalidate();
-                            bool ok = rt_remove_game_files(g_root.c_str());
+                            bool ok = remove_game_files(g_root);
                             status = check_game_files(g_root);
                             refresh_dlc();
                             dlc_st = g_dlc;

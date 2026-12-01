@@ -79,3 +79,5 @@ they are ready. The shader pipelines need a window, so they are left out and com
 builds the new version's game code from them, and when they are ready already it prints `progress 1` and exits with 0,
 so your own copy isn't needed again. Started by RecompLauncher (`RECOMPLAUNCHER_DATA` set), it also writes
 `setup/game-files.txt` in that folder once the game files are ready, and removes it before a setup starts.
+Delete game files, in the game's own Configuration too, removes `setup/game-files.txt` with them, so RecompLauncher then
+sets the game up again.
