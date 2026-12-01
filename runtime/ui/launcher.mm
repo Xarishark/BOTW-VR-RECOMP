@@ -1873,12 +1873,53 @@ extern "C" void boot_splash_close(void) {
 }
 #endif
 
-// (runtime/main.c) --prepare --game <folder>: what Set up game files does on the start screen, without a window, for a
-// launcher that brings the player's copy. One "progress <0-1> <step>" line each time the step or the bar moves (the
+// RecompLauncher's prepare.done (recomplauncher.json): a file in its data folder (RECOMPLAUNCHER_DATA) that says the
+// game files are set up. The game files stay where they always are (extracted/ in the data root: the game's folder on
+// Windows, ~/.local/share/savagewind on Linux); this file is in the same place on both. Removed before a setup starts
+// and written once it worked, so a setup cut short never looks finished. "": not started by RecompLauncher.
+static std::string prepared_file(void) {
+    const char *data = getenv("RECOMPLAUNCHER_DATA");
+    return data && *data ? std::string(data) + "/setup/game-files.txt" : "";
+}
+
+static void mark_prepared(const std::string &root, bool ready) {
+    std::string f = prepared_file();
+    if (f.empty()) return;
+    remove(f.c_str());
+    if (!ready) return;
+    mkdir(f.substr(0, f.rfind('/')).c_str(), 0755);
+    bool abs = !root.empty() && (root[0] == '/' || (root.size() > 1 && root[1] == ':'));
+    if (FILE *o = fopen(f.c_str(), "w")) {  // (what set up, and where: for a person reading it)
+        fprintf(o, "%s\n%s\n", APP_VERSION, (abs ? root : std::string(rt_data_root()) + "/" + root).c_str());
+        fclose(o);
+    }
+}
+
+// (runtime/main.c) --prepare [--game <folder>]: what Set up game files does on the start screen, without a window, for
+// a launcher that brings the player's copy. One "progress <0-1> <step>" line each time the step or the bar moves (the
 // shader pipelines need a window and are left out: they compile when first drawn). 0: the game files are ready.
+// Without a folder it sets up from the game files copied before, as the start screen does for a new version, and when
+// they're ready for this version already it only says so.
 extern "C" int launcher_prepare(const char *root, const char *src) {
     g_root = root;
     g_src = src;
+    if (!*src) {
+        std::string why = check_copied_files(g_root);
+        if (!why.empty()) {
+            mark_prepared(g_root, false);
+            fprintf(stderr, "[prepare] %s: --prepare needs --game <folder with exefs and romfs>\n", why.c_str());
+            printf("Your game files aren't set up yet (%s). Choose the folder with exefs and romfs.\n", why.c_str());
+            fflush(stdout);
+            return 1;
+        }
+        if (check_game_files(g_root).empty() && !post_update_pending(APP_VERSION)) {
+            mark_prepared(g_root, true);
+            printf("progress 1 %s\n", trv("Game files ready.").c_str());
+            fflush(stdout);
+            return 0;
+        }
+    }
+    mark_prepared(g_root, false);
     g_busy = true;
     if (post_update_pending(APP_VERSION)) post_update_reset_shaders(APP_VERSION);  // (as a plain start does)
     pthread_t t;
@@ -1905,7 +1946,9 @@ extern "C" int launcher_prepare(const char *root, const char *src) {
     pthread_mutex_lock(&g_lock);
     bool failed = g_job_failed;
     pthread_mutex_unlock(&g_lock);
-    return failed || !check_game_files(g_root).empty() ? 1 : 0;
+    bool ready = !failed && check_game_files(g_root).empty();
+    mark_prepared(g_root, ready);
+    return ready ? 0 : 1;
 }
 
 // mode (runtime/main.c): 0 setup - the game files page alone, the game starts once they're ready; 1 configuration.

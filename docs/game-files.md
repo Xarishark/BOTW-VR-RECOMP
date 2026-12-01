@@ -74,3 +74,8 @@ savagewind --prepare --game <folder with exefs and romfs>
 It copies the game files and builds the game code, printing `progress <0 to 1> <step>` lines, and exits with 0 when
 they are ready. The shader pipelines need a window, so they are left out and compile the first time they are drawn.
 `--game` on its own is unchanged: it is the Steam entry that goes straight into the game.
+
+`--game=<folder>` works the same. Without a folder, `--prepare` uses the game files it copied before: after an update it
+builds the new version's game code from them, and when they are ready already it prints `progress 1` and exits with 0,
+so your own copy isn't needed again. Started by RecompLauncher (`RECOMPLAUNCHER_DATA` set), it also writes
+`setup/game-files.txt` in that folder once the game files are ready, and removes it before a setup starts.
