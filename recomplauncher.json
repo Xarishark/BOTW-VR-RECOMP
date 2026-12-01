@@ -14,8 +14,10 @@
   },
   "prepare": {
     "program": ["savagewind.exe", "BOTW-VR.AppImage"],
-    "args": ["--prepare", "--game", "{game}"],
-    "label": "Copying your game files and building the game code"
+    "args": ["--prepare", "--game={game}"],
+    "label": "Copying your game files and building the game code",
+    "done": ["{data}/setup/game-files.txt"],
+    "keeps_copy": true
   },
   "config": [
     {
@@ -36,6 +38,7 @@
     "{local}/savagewind/save_profile.txt"
   ],
   "folders": {
+    "game": [{ "path": "{data}/setup" }],
     "saves": [
       { "path": "{install}/save", "if": "{install}/savagewind.exe" },
       { "path": "{local}/savagewind/save" }
