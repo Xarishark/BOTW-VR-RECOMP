@@ -1926,9 +1926,15 @@ extern "C" void boot_splash_close(void) {
 // a launcher that brings the player's copy. One "progress <0-1> <step>" line each time the step or the bar moves (the
 // shader pipelines need a window and are left out: they compile when first drawn). 0: the game files are ready.
 // Without a folder it sets up from the game files copied before, as the start screen does for a new version, and when
-// they're ready for this version already it only says so.
+// they're ready for this version already it only says so. With a folder, when the game files copied before are complete
+// it does the same: a launcher runs this again for every new release, and romfs is too big to copy each time (a fresh
+// copy: Set up game files on the start screen).
 extern "C" int launcher_prepare(const char *root, const char *src) {
     g_root = root;
+    if (*src && check_copied_files(g_root).empty()) {
+        fprintf(stderr, "[prepare] the game files are copied already: not copying %s again\n", src);
+        src = "";
+    }
     g_src = src;
     if (!*src) {
         std::string why = check_copied_files(g_root);
