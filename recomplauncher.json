@@ -30,9 +30,6 @@
   "saves": [
     "{data}/save",
     "{data}/save-profiles",
-    "{data}/save_profile.txt",
-    "{data}/save",
-    "{data}/save-profiles",
     "{data}/save_profile.txt"
   ],
   "folders": {
