@@ -10,7 +10,8 @@
   },
   "start": {
     "program": ["savagewind.exe", "BOTW-VR.AppImage"],
-    "args": ["--game"]
+    "args": ["--game"],
+    "opens": "game"
   },
   "prepare": {
     "program": ["savagewind.exe", "BOTW-VR.AppImage"],
@@ -160,5 +161,17 @@
   "actions": [
     { "id": "saves", "label": "Saves", "help": "Your save slots and save profiles.", "open": "saves" },
     { "id": "logs", "label": "Logs", "help": "savagewind.log, which goes with a bug report.", "open": "logs" }
-  ]
+  ],
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
+    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } },
+    "minimum": {
+      "os": "Windows 10 or later or Linux on x86-64",
+      "cpu": "A 4-thread CPU with SSE4.2 (AVX2 runs faster)",
+      "gpu": "A GPU with Vulkan 1.3",
+      "ram": "8 GB of RAM (16 GB with integrated graphics)",
+      "storage": "About 20 GB of free disk space"
+    },
+    "notes": "A PC-VR headset with an OpenXR runtime: Quest 2/3/Pro through Virtual Desktop (VDXR or SteamVR), Quest Link or Air Link, SteamVR headsets, WMR; on Linux, the system's OpenXR runtime (WiVRn, Monado)."
+  }
 }
