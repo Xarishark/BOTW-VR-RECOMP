@@ -24,11 +24,14 @@ headset have checked: [vr/FEATURES.md](vr/FEATURES.md). The log: [vr/DEVLOG.md](
 | 9 | Performance | per-eye frustum and TAA; the sun's shadow maps once a pair is there but off by default (it flickered) |
 | 10 | Release | the installer, the Windows zip and the Linux AppImage (`make appimage VR=1`, `.github/workflows/vr-release.yml`), the Options > VR page |
 
-Upstream: Savage Wind's `test` branch up to 17f715d (2026-11-19: Alpha 6, DLSS fetched at run time, FSR 3 / 4, XeSS,
-the light TAA, HDR game mode, lower requirements, macOS on Vulkan) is merged in. With VR on, the window stays SDR
-whatever Video > HDR says (the headset takes the window's SDR image); the light TAA keeps each eye's history in
-stereo, as the full one does. The temporal upscalers (DLSS, FSR 3 / 4, XeSS) and frame generation are not tested in
-the headset yet: leave Video > Upscaler off in VR for now.
+Upstream: Savage Wind 0.7.0-beta.1 (2026-11-27: the Beta 1 performance work, mods and SWMM+, achievements, the new
+Configuration and F1 menu, XeSS, DLSS frame generation, ray tracing) is merged in; what was taken, turned off in VR or
+left out is in [vr/UPSTREAMS.md](vr/UPSTREAMS.md). With VR on, the window stays SDR whatever Video > HDR says (the
+headset takes the window's SDR image); the light TAA keeps each eye's history in stereo, as the full one does. In the
+headset frame generation, ray tracing and F5's 30 fps cap are off whatever the settings say (`SAVAGEWIND_VR_FG=1`,
+`SAVAGEWIND_RT=1`: on, for testing), and the game's Options keep their own screen with the VR page
+(`SAVAGEWIND_GAME_OPTIONS_SCREEN=0`: the F1 menu, as flat). The temporal upscalers (DLSS, FSR 3 / 4, XeSS) are not
+tested in the headset yet: leave Video > Upscaler off in VR for now.
 
 Phase 1: the window image (the game with its HUD) is copied every frame to a quad layer, a screen 3 m wide 2.5 m ahead
 at eye height (`SAVAGEWIND_VR_SCREEN_WIDTH`, `SAVAGEWIND_VR_SCREEN_DISTANCE`, metres). The window keeps showing the
@@ -235,7 +238,7 @@ All the settings, as environment variables:
 | `SAVAGEWIND_VR_TWO_HANDS` | 1 | both hands on a large sword or a spear by the other hand's grip on it; `0`: off |
 | `SAVAGEWIND_VR_DROP` | 1 | the drop gesture (a grip held at the right hip); `0`: off |
 | `SAVAGEWIND_VR_SWING_HITS` | 1 | first person: the held weapon's attack sensor is on while it is swung, the damage by the swing's power; `0`: only in the game's attacks |
-| `SAVAGEWIND_VR_SWING_ATTACK` | 1 | a swing also presses the game's attack (Y: Link's attack, its combo and sound); `0`: the swing only hits (BetterVR's way). Only a swing whose hand really travels (peak 2 m/s for a slash, 1.5 m/s for a stab: a wrist flick is under 1) with a melee weapon in Link's hand presses it or turns the weapon's sensor on; the others count in the `vr` field `swings_ignored` |
+| `SAVAGEWIND_VR_SWING_ATTACK` | 0 | `1`: a swing also presses the game's attack (Y: Link's attack, its combo and sound); by default (`0`, since 2026-11-27: the animation moved Link's body under the hands, "four arms") the swing only hits (BetterVR's way). Only a swing whose hand really travels (peak 2 m/s for a slash, 1.5 m/s for a stab: a wrist flick is under 1) with a melee weapon in Link's hand presses it or turns the weapon's sensor on; the others count in the `vr` field `swings_ignored` |
 | `SAVAGEWIND_VR_WEAPON_HITS` | 1 | first person: the held weapon's actor (its physics, its hits) follows the hand; `0`: the animation's place |
 | `SAVAGEWIND_VR_BOW_ARC` | 1 | `0` / `off`: no arc of the shot while the bow is drawn; `dot`: only the aiming dot (10 m out, BetterVR's "only the aiming dot"); `faint`: every third dot (Options > VR > Bow trajectory) |
 | `SAVAGEWIND_VR_BOW_STRING` | 1 | first person, the bow drawn: its string's nock bones (String_L_2 / String_R_2 of the bow's model) at the string hand, at most 0.9 m from the grip (BetterVR's hook_PoseBowString); `0`: the draw animation's string |
@@ -264,6 +267,10 @@ All the settings, as environment variables:
 | `SAVAGEWIND_LOG_NEW_FS` / `SAVAGEWIND_WATCH_FS` | off | (development) each fragment shader the first time it draws, with the frame / the draws of the listed shader hashes (comma separated), at most a line a second each: how the scope's lens was told apart |
 | `SAVAGEWIND_VR_SNAP_DEGREES` | 45 | the step |
 | `SAVAGEWIND_VR_HEIGHT` | 1440 | the eye images' height (the width follows the headset's shape); Options > VR > Eye resolution (1080, 1440, 1800, 2160; applied live); with Video > Render scale above 100% the game draws them sharper. In VR the Video page leaves out the rows that do nothing there (fullscreen, monitor, window size, wide-screen fill, HUD at edges, field of view, frame rate, VSync) |
+| `SAVAGEWIND_VR_RAY_FIX` | 1 | `0`: the local lights' view ray as the game makes it, for a centred field (Stereo: a torch's light on one side in one eye and on the other in the other); `SAVAGEWIND_VR_RAY_SIGN="<x> <y>"` its signs (a check) |
+| `SAVAGEWIND_VR_PAIR_POSE` | 1 | `0`: Stereo's right frame animates Link again instead of drawing the left frame's pose (his body somewhere else in each eye while walking) |
+| `SAVAGEWIND_VR_BODY_OTHER_GATE` | 1 | what hangs from Link (armor, the weapons on his back) turned with his body when its root is within 0.25 m of one of his bones (now or a frame either way), or within 0.4 m for 15 frames in a row, and kept while within 0.6 m. `0`: the old single 0.25 m line, which running let the shield and the bow in and out of the turn frame to frame (2026-11-29) |
+| `SAVAGEWIND_VR_TIPS` | 1 | the game's loading tips replaced by BOTW VR's, the headset's controls and gestures, in the game's text language (runtime/ui/vr_tips.mm). `0`: the game's. `SAVAGEWIND_VR_TIPS_DUMP=<file>`: the patched language pack written there (tests) |
 | `SAVAGEWIND_VR_ASYMMETRIC` | 1 | `0`: each eye's picture covers a symmetric field (the wider side mirrored) instead of the eye's own off-centre one |
 | `SAVAGEWIND_VR_DEPTH` | off | `1`: each eye also submits the game's scene depth (`XR_KHR_composition_layer_depth`) when the runtime offers its format. Off by default: a Quest 3 run through Virtual Desktop with it on lost the Vulkan device as the world came up (2026-11-19) |
 | `SAVAGEWIND_VR_TAA` | 1 | `0`: in stereo, SMAA in place of Anti-aliasing TAA for the run (the earlier behaviour) |
@@ -273,7 +280,7 @@ All the settings, as environment variables:
 | `SAVAGEWIND_VR_HIDE_WINDOW` | 1 | `0`: keep the game's window on the monitor while the headset session runs (by default it is hidden then, and shown again when the session ends; Options > VR > Hide the window on the monitor) |
 | `SAVAGEWIND_VR_EXPERIMENTAL` | 0 | `1`: experimental features may run (Options > VR > Experimental features): today Rendering: Multiview |
 | `SAVAGEWIND_VR_RENDER` | auto | How the eyes are drawn, as Options > VR > Rendering (`vr_render_mode`; read at start): `auto` stereo for now (multiview once both eyes match everywhere); `stereo` a game frame per eye; `multiview` both eyes in one pass, experimental - only with `vr_experimental` / `SAVAGEWIND_VR_EXPERIMENTAL=1` (Options > VR > Experimental features), else stereo: some effects can show in one eye only (stereo on a driver without it); `mono` one centred picture for both eyes, no stereoscopic depth (never automatic). The log's `[vr] rendering:` line says which ran. The older variables below win over it |
-| `SAVAGEWIND_VR_MV` | (option) | `1` (with `SAVAGEWIND_VR_SYNC=1`): multiview, both eyes drawn in one pass, TAA per eye - 147.5 headset fps against 98.5 in stereo with TAA on the test machine ([vr/PERFORMANCE.md](vr/PERFORMANCE.md)); `0`: stereo; `SAVAGEWIND_VR_MV_SHOW=1` the left eye shows the right layer too, `SAVAGEWIND_VR_MV_DEBUG=1..4` test patches of the right eye's constants (2: zeroed), `SAVAGEWIND_VR_MV_DUMPVS=1` multiview vertex shaders' GLSL |
+| `SAVAGEWIND_VR_MV` | (option) | `1` (with `SAVAGEWIND_VR_SYNC=1`): multiview, both eyes drawn in one pass, TAA per eye - 147.5 headset fps against 98.5 in stereo with TAA on the test machine ([vr/PERFORMANCE.md](vr/PERFORMANCE.md)); `0`: stereo; `SAVAGEWIND_VR_MV_SHOW=1` the left eye shows the right layer too, `SAVAGEWIND_VR_MV_DEBUG=1..4` test patches of the right eye's constants (2: zeroed), `SAVAGEWIND_VR_MV_DUMPVS=1` multiview vertex shaders' GLSL, `SAVAGEWIND_VR_MV_FORCE=<w>x<h>` colour targets of that size per eye (tests), `SAVAGEWIND_VR_MV_DIFF=<file>` when the file appears the next frame's passes compared eye against eye into `<file>.txt` (`SAVAGEWIND_VR_MV_DIFF_W=<width>`: draw by draw for targets that wide) |
 | `SAVAGEWIND_VK_MV_TEST` | 0 | `1`: (multiview in progress, [vr/PERFORMANCE.md](vr/PERFORMANCE.md)) every vertex and fragment shader the game uses is also translated as its multiview variant and compiled to SPIR-V, unused; `[mv-test]` lines count them and the failures (their GLSL in mvtest_<n>.glsl) |
 | `SAVAGEWIND_VR_SYNC_CENSUS` | 0 | `1`: (in progress, [vr/SYNC_STEREO.md](vr/SYNC_STEREO.md)) every 4 s the constant buffers the draws read are searched for the camera's matrices; `[vr-sync] census` lines in the log |
 | `SAVAGEWIND_VR_WINDOW` | left | the desktop window in stereo: the left eye only; `both`: each frame as drawn (the window flickers between the eyes) |
@@ -416,13 +423,14 @@ BOTW VR has its own version, apart from Savage Wind's (the recomp it is built on
 `<phase>-<release>` ("alpha-2026.11.26.2", shown as "alpha 2026.11.26.2"). The release is the date and that day's
 number, as the tag `vr-<release>`: set `BOTWVR_RELEASE` in the commit the tag is made on (`vr-release.yml` refuses a
 tag that does not match). The phase stays alpha until every serious bug is called fixed, then beta. The release files
-are `BOTW-VR-<version>-Windows.zip`, `-Linux-x86_64.AppImage` and `-Linux-SteamFrame-aarch64.AppImage`; logs start
+are `BOTW-VR-Recomp-<version>-Windows.zip`, `-x86_64.AppImage` and `-SteamFrame-aarch64.AppImage` (the project's name,
+no "Linux": the AppImage catalog's test asks for both); logs start
 with `BOTW VR alpha 2026.11.26.2 (Savage Wind 0.6.0-alpha.6)`.
 
 ### Release package (Windows)
 
 `make dist VR=1` is the upstream release (`make dist`, docs/BUILD-windows.md: `make deps-windows`,
-`tools/fetch_zig.sh`, `make gen-helper` first) with VR built in. Its zip, `build/dist/BOTW-VR-<version>-Windows.zip`,
+`tools/fetch_zig.sh`, `make gen-helper` first) with VR built in. Its zip, `build/dist/BOTW-VR-Recomp-<version>-Windows.zip`,
 holds no game code (the player's own dump is set up and the game code built on their PC at the first start, as
 upstream), defaults every game executable to VR, and adds:
 - `Savage Wind VR.exe` (tools/vr/vr_launcher.c): the game started from its own folder with `SAVAGEWIND_VR=1`; it
@@ -507,7 +515,12 @@ Without `VR=1` the device.c hooks are macros that make the plain Vulkan calls.
 | `python tools/vr/test_vr_drop.py --save <scratch save> [--item bow]` | as above | the drop gesture: the weapon or bow out, its grip held at the right hip; the quick selector's native drop reports the item dropped and done, and its model lies on the ground |
 | `python tools/vr/test_vr_swing_hits.py --save <scratch save>` | as above | hits by swinging: the melee weapon out, a fast cut with `SAVAGEWIND_VR_SWING_ATTACK=0`; two runs: with swing hits the weapon's sensor (its actor + 0xd09) is on in the cut and off before and after it, without them never |
 | `python tools/vr/test_vr_weapon_hits.py --save <scratch save>` | as above | the weapon's hits at the hand: the melee weapon out, the right controller held far to the right; two runs: with the hits on, the weapon's actor is moved (`weapons_moved`) and its matrices are at the controller, 0.7 m from Link; off, 0.4 m, where the animation holds it |
-| `python tools/vr/test_vr_bow.py --save <scratch save>` | as above | the bow aimed by hand: the bow taken out, the hands held 60 deg right of the head, a draw and a shot; the arrow flies within 8 deg of the hands' line and away from the head's; the left eye's pictures (fake_xr captures) show the arc's dots while drawing, not before and not after the shot |
+| `python tools/vr/test_vr_bow.py --save <scratch save> [--others 2]` | as above | the bow aimed by hand: the bow taken out, the hands held 60 deg right of the head, a draw and a shot; every arrow flies within 8 deg of the hands' line and away from the head's (a multi-shot bow, `tools/vr/save_equip.py` and `--others 2`: its other arrows too, turned with the main one at main+0x92cfbc); the left eye's pictures (fake_xr captures) show the arc's dots while drawing, not before and not after the shot |
+| `python tools/vr/test_vr_attack_arms.py --save <scratch save>` | as above | attacking shows two arms: the melee weapon out, four fast cuts; read as attacks, none presses the game's attack (its animation: "four arms", 2026-11-27), the swing still hits, and the armor's wrists stay on Link's (`armor_wrist_off`); `--swing-attack 1` is the negative control |
+| `python tools/vr/test_vr_body_walk.py --save <scratch save>` | as above | Stereo, walking: Link's body the same in both eyes (eyes 0 m apart, looking down at him; "the whole body flickers", 2026-11-27); the right frame draws the left frame's pose (`SAVAGEWIND_VR_PAIR_POSE=0` is the negative control) |
+| `python tools/vr/test_vr_body_run.py --save <a save with a claymore and a shield: save_equip.py>` | as above | running and sprinting diagonally: no model on Link left out of his body's turn (`vr` `body_other_left`; `SAVAGEWIND_VR_BODY_OTHER_GATE=0` is the negative control) |
+| `python tools/vr/test_vr_slot_guide.py --save <scratch save>` | as above | the hands at the mouth: no guide disc there, the whistle still comes; the shoulder's disc still shows |
+| `python tools/vr/test_vr_tips.py --save <scratch save> [--lang USes]` | as above | the loading tips in the language's pack are BOTW VR's (the game-over ones the game's); the first load's screen to look at (`SAVAGEWIND_VR_TIPS=0` is the negative control) |
 
 For the case format and the distinction between replayable fake-runtime evidence and headset evidence, see
 [Writing repeatable VR regression cases](vr/TESTING.md).

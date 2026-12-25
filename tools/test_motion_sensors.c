@@ -4,13 +4,18 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../runtime/hle/motion.c"
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 Settings g_settings = {.motion_sens = 1, .motion_sens_y = 1};
+bool rt_mirror(void) { return g_settings.mirrored_world; }  // (output_scale.c: Mirrored world as set; VR builds turn it off)
 static uint64_t clock_ns = 1000000000ull;
 uint64_t plat_now_ns(void) { return clock_ns; }
 static bool in_apparatus;
 bool pc_gyro_keyboard_active(void) { return in_apparatus; }
 bool settings_handheld(void) { return false; }
+bool input_pad_focused(void) { return true; }
+bool input_pad_sensor_only(SDL_Gamepad *p) { return motion_pad_sensor_only(p); }
 
 static void near(double a, double b, const char *what) {
     if (fabs(a - b) > 1e-6) { fprintf(stderr, "%s: got %.9f, expected %.9f\n", what, a, b); abort(); }
@@ -209,11 +214,52 @@ static void steam_hidden(void) {
     nhidden = 0;
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "0x054c/0x0ce6,0x28de/0x1205, 0x057e/0x2009");
     motion_before_sdl_init();
-    assert(nhidden == 2);
+    assert(nhidden == 1);
     assert(hidden[0].vendor == 0x054c && hidden[0].product == 0x0ce6);
-    assert(hidden[1].vendor == 0x057e && hidden[1].product == 0x2009);
-    assert(!strcmp(SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES), "0x28de/0x1205"));  // (Valve's stay hidden)
-    printf("Steam Input: its hidden controllers opened for their sensors, Valve's kept hidden PASS\n");
+    // (Valve's and Nintendo's stay hidden: SDL's drivers for them restart the controller Steam is using, #136)
+    assert(!strcmp(SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES), "0x28de/0x1205,0x057e/0x2009"));
+    printf("Steam Input: its hidden controllers opened for their sensors, Valve's and Nintendo's kept hidden PASS\n");
+}
+
+// A handheld and an external pad both have Steam virtual controllers. Only the external
+// pad's unique physical sensor may match its ids; an unrelated or identical second pad is not guessed.
+static SDL_JoystickID sensor_test_pad(uint16_t vendor, uint16_t product, bool sensors) {
+    SDL_VirtualJoystickSensorDesc sensor[] = {{SDL_SENSOR_GYRO, 120}, {SDL_SENSOR_ACCEL, 120}};
+    SDL_VirtualJoystickDesc desc = {0};
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = vendor, desc.product_id = product;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT, desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+    desc.name = "Motion association test";
+    desc.nsensors = sensors ? 2 : 0, desc.sensors = sensors ? sensor : NULL;
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    assert(id);
+    return id;
+}
+
+static void steam_sensor_identity(void) {
+    assert(SDL_Init(SDL_INIT_GAMEPAD));
+    nhidden = 1, hidden[0].vendor = 0x2dc8, hidden[0].product = 0x6012;
+    SDL_JoystickID ids[] = {
+        sensor_test_pad(0x2dc8, 0x6012, false),  // external Steam virtual pad
+        sensor_test_pad(0x28de, 0x12fd, false), // handheld Steam virtual pad
+        sensor_test_pad(0x2dc8, 0x6012, true),  // physical external sensor
+        sensor_test_pad(0x054c, 0x0ce6, true),  // unrelated sensor
+        sensor_test_pad(0x2dc8, 0x6012, true),  // a second identical pad: ambiguous
+    };
+    SDL_Gamepad *pads[5];
+    for (int i = 0; i < 5; i++) { pads[i] = SDL_OpenGamepad(ids[i]); assert(pads[i]); }
+    assert(steam_sensor_match(pads[0], pads, 4) == pads[2]);
+    assert(steam_sensor_match(pads[1], pads, 4) == NULL); // return to the handheld's fallback
+    assert(steam_sensor_match(pads[0], pads, 2) == NULL); // disconnected external sensor
+    assert(steam_sensor_match(pads[0], pads, 5) == NULL); // do not guess between identical pads
+    nhidden = 0;
+    assert(steam_sensor_match(pads[0], pads, 4) == NULL); // only a sensor hidden by Steam
+    for (int i = 0; i < 5; i++) { SDL_CloseGamepad(pads[i]); assert(SDL_DetachVirtualJoystick(ids[i])); }
+    SDL_Quit();
+    printf("Steam Input sensor identity: external, handheld, disconnected and ambiguous PASS\n");
 }
 
 static void dsu_axes(void) {
@@ -228,13 +274,174 @@ static void dsu_axes(void) {
     printf("DSU axes: a server's order and signs set right, a wrong setting refused PASS\n");
 }
 
+// An accelerometer at another scale (a Switch Pro Controller over USB read 2.05 G lying still, #1365): gravity still
+// levels the tilt and the gyroscope's bias is still learnt, so a biased gyroscope doesn't tilt it over minutes
+static void scaled_accel(void) {
+    select_motion(SRC_PAD);
+    settings(1, 1, 0, false);
+    double acc[3] = {0, 0, -2.05}, gyro[3] = {0.03, 0, 0};  // flat, still; 1.7 degrees/s of bias about its X
+    for (int i = 0; i < 200 * 20; i++) {
+        sensor_accel(acc);
+        fuse_gyro(gyro, 0.005);
+    }
+    Mat m;
+    quat_mat(g.q, m);
+    double tilt = acos(m[2][2] > 1 ? 1 : m[2][2]) * 180 / PI;
+    if (tilt > 2) { fprintf(stderr, "scaled accelerometer: tilted %.1f degrees after 20 s\n", tilt); abort(); }
+    near(g.acc[2], -1, "scaled accelerometer: taken as 1 G");
+    if (fabs(g.bias[0] - 0.03) > 0.005) { fprintf(stderr, "scaled accelerometer: bias %.4f, expected 0.03\n", g.bias[0]); abort(); }
+    select_motion(SRC_NONE);
+    printf("accelerometer at 2.05 G: taken as 1 G, the tilt levelled, the bias learnt PASS\n");
+}
+
+// A fast level turn: the controller swings around the player's wrists, so the accelerometer reads the swing with gravity
+// and still about 1 G (0.6 G sideways, 1.17 G in all). The tilt must stay level (#1646: it went some 7 degrees off)
+static void fast_turn(void) {
+    select_motion(SRC_PAD);
+    settings(1, 1, 0, false);
+    double flat[3] = {0, 0, -1}, swung[3] = {0, 0.6, -1}, still[3] = {0, 0, 0}, yaw[3] = {0, 0, 6.5};
+    for (int i = 0; i < 200; i++) { sensor_accel(flat); fuse_gyro(still, 0.005); }
+    double worst = 0;
+    for (int i = 0; i < 200; i++) {
+        yaw[2] = i / 50 % 2 ? -6.5 : 6.5;  // (side to side: the swing stays on the same side)
+        sensor_accel(swung);
+        fuse_gyro(yaw, 0.005);
+        Mat m;
+        quat_mat(g.q, m);
+        worst = fmax(worst, acos(m[2][2] > 1 ? 1 : m[2][2]) * 180 / PI);
+    }
+    if (worst > 1) { fprintf(stderr, "fast turn: tilted %.1f degrees\n", worst); abort(); }
+    select_motion(SRC_NONE);
+    printf("fast level turn: the tilt stays level PASS\n");
+}
+
+// A DualSense at a shrine apparatus (#1685), as SDL's events at 250 Hz: `seconds` of it turning by w (rad/s, Switch
+// axes), `hand` adding the unsteadiness of the hands holding it, while the sticks are where they are. real: its true pose.
+static Quat real;
+static float stick_lx, stick_rx;
+static bool play_gyro_driven;  // the game got the sensors' pose at the end
+static void play(double seconds, double wx, double wy, double wz, bool hand) {
+    static uint64_t sensor_ts = 1000;
+    static int tick;
+    for (int i = 0, n = (int)(seconds * 250 + 0.5); i < n; i++, tick++) {
+        double shake = hand ? 0.03 : 0, w[3] = {wx + shake * sin(tick * 0.15), wy + shake * sin(tick * 0.11), wz};
+        real = qnorm(qmul(real, rotation_step(w, 0.004)));
+        Mat m;
+        quat_mat(real, m);
+        clock_ns += 4000000, sensor_ts += 4000000;
+        SDL_Event e = {0};
+        e.gsensor.which = 7, e.gsensor.timestamp = clock_ns, e.gsensor.sensor_timestamp = sensor_ts;
+        e.gsensor.sensor = SDL_SENSOR_ACCEL;  // (SDL's axes: X right, Y up, Z toward the player)
+        e.gsensor.data[0] = (float)(m[2][0] * SDL_STANDARD_GRAVITY), e.gsensor.data[1] = (float)(m[2][2] * SDL_STANDARD_GRAVITY);
+        e.gsensor.data[2] = (float)(-m[2][1] * SDL_STANDARD_GRAVITY);
+        motion_sensor_event(&e);
+        e.gsensor.sensor = SDL_SENSOR_GYRO;
+        e.gsensor.data[0] = (float)w[0], e.gsensor.data[1] = (float)w[2], e.gsensor.data[2] = (float)-w[1];
+        motion_sensor_event(&e);
+        if (tick % 4 == 0) motion_dualstick(stick_lx, 0, stick_rx, 0, 0.016, false);
+        update(clock_ns);
+    }
+    // the sensors' pose reached the game: gravity as the real controller has it
+    Mat m;
+    quat_mat(real, m);
+    double d = 0;
+    for (int i = 0; i < 3; i++) d += fabs(s.ring[s.head].acc[i] + m[2][i]);
+    play_gyro_driven = s.src > 0 && d < 0.1;
+}
+static void play_start(void) {
+    motion_reboot_reset();
+    select_motion(SRC_NONE);
+    memset(&g, 0, sizeof g), g.q.w = g.aim_q.w = 1, g.acc[2] = -1;
+    memset(&hs, 0, sizeof hs), memset(&ck, 0, sizeof ck);
+    memset(&backend, 0, sizeof backend);
+    backend.enabled = true, backend.pad_id = 7;
+    real = (Quat){1, 0, 0, 0};
+    stick_lx = stick_rx = 0;
+    in_apparatus = true;
+    play(0.5, 0, 0, 0, true);
+}
+static void sticks_and_sensors(void) {
+    settings(1, 1, 0, false);
+    g_settings.shrine_stick_sens = 1;
+    // In the hands: the sticks, however far and long, leave it to the gyroscope
+    play_start();
+    play(2, 0.2, 0, 0, true);
+    assert(play_gyro_driven);
+    for (int k = 0; k < 6; k++) {
+        stick_lx = k % 2 ? 1 : -1, stick_rx = k % 3 ? 0.6f : 0;
+        play(0.7, 0, 0.3, 0, true);
+        assert(play_gyro_driven);
+    }
+    play(3, 0, 0, 0, true);  // (held steady, a stick held)
+    assert(play_gyro_driven);
+    stick_lx = stick_rx = 0;
+    play(1, -0.4, 0, 0, true);
+    assert(play_gyro_driven);
+    // The mouse takes over when it is used, and keeps its pose
+    motion_gizmo_arcball((float)cos(0.3), (float)sin(0.3), 0, 0);
+    play(2, 0, 0, 0, true);
+    assert(s.src == 0 && virtual_posed());
+    motion_mouse(50, 50);  // (without the tilt key the mouse moves nothing)
+    // ... until the controller is tilted
+    play(0.8, 0, 0.6, 0, true);
+    assert(play_gyro_driven && !virtual_posed());
+    // ... or its stick pushed
+    motion_gizmo_arcball((float)cos(0.3), (float)sin(0.3), 0, 0);
+    play(1, 0, 0, 0, true);
+    assert(s.src == 0);
+    stick_lx = 1;
+    play(0.2, 0, 0, 0, true);
+    assert(play_gyro_driven);
+    // ... but not while the mouse is at it
+    stick_lx = 0;
+    for (int k = 0; k < 20; k++) {
+        motion_gizmo_arcball((float)cos(0.02), (float)sin(0.02), 0, 0);
+        play(0.1, 0, k % 2 ? 1 : -1, 0, true);
+        assert(s.src == 0);
+    }
+    // The gyro keys the same
+    play_start();
+    motion_keyboard(1, 0, 0, false);
+    play(1, 0, 0.5, 0, true);
+    assert(s.src == 0);
+    motion_keyboard(0, 0, 0, false);
+    play(1.5, 0, -0.5, 0, true);
+    assert(play_gyro_driven);
+    // Lying still (a handheld on its dock): the sticks turn it, and go on from any position; picked up, the gyroscope again
+    play_start();
+    play(2, 0, 0, 0, false);
+    stick_lx = 0.4f;
+    play(0.5, 0, 0, 0, false);
+    assert(play_gyro_driven);
+    stick_lx = 1;
+    play(0.5, 0, 0, 0, false);
+    assert(s.src == 0);
+    stick_lx = 0.2f;
+    double roll = virtual_roll();
+    play(0.5, 0, 0, 0, false);
+    assert(s.src == 0 && virtual_roll() > roll + 0.1);
+    stick_lx = 0;
+    play(60, 0, 0, 0, false);
+    assert(s.src == 0);
+    play(1, 0.5, 0, 0, true);
+    assert(play_gyro_driven);
+    in_apparatus = false;
+    select_motion(SRC_NONE);
+    printf("shrine apparatus: the sticks leave it to a gyroscope in the hands, the mouse and keys take over while used, the "
+           "sticks with the controller lying still PASS\n");
+}
+
 int main(void) {
     world_axes();
     repeated_reports();
     clock_speed();
     apparatus_pose();
     twins_found();
+    steam_sensor_identity();
     steam_hidden();
     dsu_axes();
+    scaled_accel();
+    fast_turn();
+    sticks_and_sensors();
     return 0;
 }

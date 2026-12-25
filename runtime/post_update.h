@@ -34,6 +34,11 @@ typedef enum { UPDATE_IDLE, UPDATE_CHECKING, UPDATE_AVAILABLE, UPDATE_CURRENT, U
 const char *update_launcher(void);
 
 void update_check_start(void);  // asks SW Update, in the background (no network code in the game itself)
+// The update channel chosen (settings update_channel) for SW Update, which reads SAVAGEWIND_UPDATE_CHANNEL, and the
+// check asked again on it (Configuration > General > Updates). update_channel_nightly: what the channel is now.
+void update_channel_apply(void);
+bool update_channel_nightly(void);
+void update_check_again(void);
 UpdateState update_check_state(char *version, size_t version_size, char *message, size_t message_size);
 // Starts SW Update to install it / to go back; true: this program must quit now so its files can be replaced.
 bool update_apply_start(void);
@@ -43,6 +48,10 @@ bool update_rollback_start(void);
 bool update_applies_here(void);
 void update_apply_here(char *title, size_t title_size, char *what, size_t what_size);
 float update_apply_progress(void);
+// BOTW VR: an update is not installed in place; UPDATE opens the new release's page instead. update_open_page: false
+// if it couldn't (message says what to do).
+bool update_opens_page(void);
+bool update_open_page(char *message, size_t message_size);
 
 #ifdef __cplusplus
 }

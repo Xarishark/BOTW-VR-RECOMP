@@ -21,6 +21,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "../rt.h"
 #include "../framepace.h"
@@ -52,15 +53,20 @@ static struct {
     float turn;            // snap turning's turns so far (radians, +: to the left), on top of the game camera's heading
     float yaw_prev;        // the game camera's heading at the last camera (radians), and when (plat_now_ns)
     uint64_t yaw_prev_ns;
+    float view_yaw;        // the heading the view was last drawn with (the game camera's plus c.turn; `vr` view_yaw)
     uint64_t kept_turns;   // cameras whose own fast turn was kept off the view (the left trigger's recentre)
     float window_aspect;   // the window image's width / height
     float out[9];          // the last eye / at / up written
+    float outs[8][9];      // ... and the ones before it (both eyes', the frame's other cameras): what the game may hand back
+    int outs_n;
+    uint64_t pair_hands_kept;   // right frames whose hands were their left frame's (vr_pair_hand)
     float view_out[9];     // ... the view's own, before a debug camera moved it (vr_view_heading)
     bool out_ok;
     float game[9];         // the game's own eye / at / up, as it last set them: a camera that holds still is not set
                            // again, and what rt_lookat then sees is what was written here last (so is the camera's copy)
     vr_pair pair;          // stereo: which eye each frame draws, and its game time (vr_pair.h)
     bool cam_set;          // a camera of this frame has been set, not yet presented
+    bool cam_left;         // ... and one left as the game's (the virtual screen), not yet presented
     vr_view cur;           // what the frame is drawn as (its cameras' last setting)
     float tan_x, tan_y;    // the frustum this frame's world camera gets
     vr_view q[QUEUE];      // frames presented by the game, not yet by the queue thread
@@ -70,6 +76,11 @@ static struct {
     float eye_height, forward;  // first person: the eye above Link's feet, and ahead of his head's centre (m)
     float eye_used;             // ... the height used last (Standing: the player's own)
     float climb_eye;            // climbing: how far the eye is put back from the wall (0..1)
+    float tp_dist[64];          // third person: the camera's distance from Link's head, the last frames (no collision)
+    double tp_t[64];
+    int tp_n;
+    uint64_t tp_unpushed;       // frames the camera was put back past what pushed it in
+    float tp_free;              // the last free distance (kept while the camera stays pulled in)
     bool fp_now;           // the last camera was set in first person
     int events;            // -1 not read yet: SAVAGEWIND_VR_EVENTS (EV_*)
     bool in_event;         // the last camera was set in an event
@@ -119,7 +130,9 @@ static float env_f(const char *name, float def, float lo, float hi) {
 // behind him. SAVAGEWIND_VR_EYE_HEIGHT (1.55 m above his feet) and SAVAGEWIND_VR_EYE_FORWARD (0.22 m ahead, out of his
 // head's model) place it.
 static bool first_person(void) {
-    bool first = vr_opt(VR_OPT_VIEW) == 0;   // (live: the Options screen's VR page)
+    // (the free camera, photo mode: its view, with the head on it, as the game's camera in third person)
+    extern bool freecam_active(void);
+    bool first = vr_opt(VR_OPT_VIEW) == 0 && !freecam_active();   // (live: the Options screen's VR page)
     if (c.first < 0 || first != c.first) {
         c.first = first;
         c.eye_height = env_f("SAVAGEWIND_VR_EYE_HEIGHT", 1.55f, 0.3f, 3.0f);
@@ -150,15 +163,18 @@ static void trace(const char *what, int eye, int world) {
 //   stereo     a game frame per eye, in turn (the game's clock once a pair)
 //   multiview  one game frame a pair, both eyes drawn in one pass into two layers (runtime/nvn/vulkan/exec.c mv_on)
 //   mono       one picture from the head's centre for both eyes: no stereoscopic depth. Only when chosen, never automatic
-//   automatic  stereo for now: in a headset multiview still showed things in one eye only (smoke, part of the floor,
-//              an enemy's marker moved; 2026-11-25). With VR_AUTO_MULTIVIEW 1: multiview when the driver has it and
-//              Video's Upscaler is off (multiview does not apply it yet; Sharpening and Colour it does); else stereo
+//   automatic  multiview when the driver has it and Video's Upscaler is off (multiview does not apply it yet;
+//              Sharpening and Colour it does), else stereo (VR_AUTO_MULTIVIEW 0: always stereo, as from 2026-11-25,
+//              when a headset showed multiview drawing things in one eye only, to 2026-12-12)
 // The older variables still win: SAVAGEWIND_VR_STEREO=0 mono; SAVAGEWIND_VR_SYNC=1 with SAVAGEWIND_VR_MV=1 multiview,
 // alone the synchronous stereo prototype (a replay for the right eye: research only); SAVAGEWIND_VR_SYNC=0 or
 // SAVAGEWIND_VR_MV=0 stereo. Multiview asked for on a driver without it falls back to stereo. Until the Vulkan device
 // exists the driver's answer is unknown: VR_PATH_PENDING, asked again later.
 enum { VR_PATH_PENDING = -1, VR_PATH_STEREO, VR_PATH_MULTIVIEW, VR_PATH_SYNC, VR_PATH_MONO };
-#define VR_AUTO_MULTIVIEW 0   // (Automatic picks multiview: once both eyes match in every pass)
+// (Automatic picks multiview since 2026-12-12: the eyes match standing in one place (test_vr_eye_match.py, 0.00-0.16%)
+// and each draws from its own place with the eyes apart (test_vr_eye_shift.py: the right eye at A against the left
+// moved there, nothing beyond what moved in the time), +35% headset fps over Stereo)
+#define VR_AUTO_MULTIVIEW 1
 static const char *const path_names[] = {"stereo (a game frame per eye)", "multiview (both eyes in one pass)",
                                          "synchronous stereo prototype (SAVAGEWIND_VR_SYNC)",
                                          "mono (one picture for both eyes, no stereoscopic depth)"};
@@ -176,14 +192,7 @@ static int path_asked(bool *autom) {
     if (env_is("SAVAGEWIND_VR_SYNC", '0') || env_is("SAVAGEWIND_VR_MV", '0')) return VR_PATH_STEREO;
     switch (vr_opt(VR_OPT_RENDER)) {
     case 1: return VR_PATH_STEREO;
-    case 2:
-        // (experimental: only with Options > VR > Experimental features on - a tester picking it should not get a
-        // degraded game by surprise; the variables above stay for development)
-        if (vr_opt(VR_OPT_EXPERIMENTAL) != 1) {
-            static bool said;
-            if (!said) said = true, LOG("[vr] Multiview chosen, but Options > VR > Experimental features is off: stereo\n");
-            return VR_PATH_STEREO;
-        }
+    case 2:   // (behind Experimental features until 2026-12-12, when it became Automatic's choice)
         return VR_PATH_MULTIVIEW;
     case 3: return VR_PATH_MONO;
     default: *autom = true; return VR_AUTO_MULTIVIEW ? VR_PATH_MULTIVIEW : VR_PATH_STEREO;
@@ -192,8 +201,7 @@ static int path_asked(bool *autom) {
 
 // Video's options multiview does not apply to its two-layer scene yet: the upscalers (they change the scene's size)
 static const char *post_effect_on(void) {
-    // (the eyes' depth to the compositor, opt-in: multiview does not attach it yet)
-    if (env_is("SAVAGEWIND_VR_DEPTH", '1')) return "SAVAGEWIND_VR_DEPTH (the eyes' depth)";
+    // (the eyes' depth to the compositor: multiview gives each eye its layer of the depth since 2026-12-12)
     if (g_settings.upscaler != UPSCALE_OFF) return "Video > Upscaler";
     // (Sharpening and Colour: per eye in multiview too since 2026-11-26, exec.c mv_scene_post)
     return NULL;
@@ -248,6 +256,42 @@ static bool stereo_on(void) {
     }
     return c.stereo;
 }
+
+// (vr_input.c vr_hand_pose) Stereo: the controllers located once a pair, as the head is (c.pair_views). Each game
+// frame located them again, the right one a little later: a real runtime's prediction for the same display time moves
+// on as new tracking comes, so with the hands moving the right eye drew them somewhere else than the left one -
+// "the left and right hand rendering when moving gives a crosseyed effect" (26.2's tester, Stereo). fake_xr gives the
+// same pose for the same time every time, which hid it. The pair's left frame locates and keeps them; its right frame
+// draws with the kept ones. Not in synchronous stereo / multiview (one frame a pair) or mono, nor with
+// SAVAGEWIND_VR_PAIR_ANCHOR=0 (each eye its own, as before)
+static struct { uint64_t id; bool ok; vr_pose p; } pair_hand[2];
+bool vr_pair_hand(int hand, vr_pose *io, bool located) {
+    static int same = -1;
+    if (same < 0) same = !(getenv("SAVAGEWIND_VR_PAIR_ANCHOR") && *getenv("SAVAGEWIND_VR_PAIR_ANCHOR") == '0');
+    static int logn = -1;   // (SAVAGEWIND_VR_LOG_PAIR_HANDS=<n>: the first n locations, the eye and where, to the log)
+    if (logn < 0) logn = getenv("SAVAGEWIND_VR_LOG_PAIR_HANDS") ? atoi(getenv("SAVAGEWIND_VR_LOG_PAIR_HANDS")) : 0;
+    if (logn > 0 && located && hand == 1) {
+        logn--;
+        LOG("[vr-hand] eye %d pair %llu located x %.4f\n", c.pair.open ? c.pair.eye : -1,
+            (unsigned long long)vr_pair_id(&c.pair), io->p.x);
+    }
+    if (hand < 0 || hand > 1 || !same || !stereo_on() || vr_sync_mode() || !vr_world_view()) return located;
+    pthread_mutex_lock(&lock);
+    // (the frame's eye as its clock step chose it, rt_vfr_update at the frame's start: not chosen here, as a call from
+    // another thread would choose it at the wrong time)
+    int eye = c.pair.open ? c.pair.eye : -1;
+    uint64_t id = vr_pair_id(&c.pair);
+    bool ok = located;
+    if (eye == 1 && id && pair_hand[hand].id == id && pair_hand[hand].ok) {
+        *io = pair_hand[hand].p, ok = true;
+        c.pair_hands_kept++;
+    } else if (eye == 0 && id && located) {
+        pair_hand[hand].id = id, pair_hand[hand].ok = true, pair_hand[hand].p = *io;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+uint64_t vr_pair_hands_kept(void) { return c.pair_hands_kept; }
 
 // ---- events (cutscenes): BetterVR's modes (SAVAGEWIND_VR_EVENTS) ----
 //   auto    (the default) as BetterVR's table says for each event (runtime/vr/vr_event_table.h, from BetterVR's
@@ -395,9 +439,33 @@ bool vr_paces(void) { return vr_enabled() && vr_session_running(); }
 // why an event is on the virtual screen, in the log once each time it changes (an item's card did not show in a Quest
 // 3, 2026-11-20: which screen or state the game was in)
 static bool world_view(const char **why);
+static _Thread_local bool held_tl;   // (vr_world_view's latch held this thread's frame off the world)
 bool vr_world_view(void) {
+    // Asked for nearly every draw (the translating thread: the flare's and depth of field's skips, the eyes' field in
+    // the constants) and it walks the game's screens and event each time: 3-5% of that thread in Stereo. Kept for
+    // 32 asks within a presented frame, per thread (a frame has thousands of draws; what it answers changes between
+    // frames). Not a clock: reading one each time cost 2.7% of the thread itself
+    extern uint64_t renderer_present_count(void);
+    static _Thread_local uint64_t kept_frame = ~0ull;
+    static _Thread_local unsigned kept_asks;
+    static _Thread_local bool kept;
+    uint64_t frame = renderer_present_count();
+    if (frame == kept_frame && ++kept_asks < 32) return kept;
     const char *why = NULL;
     bool v = world_view(&why);
+    // From the virtual screen back to the world only between frames: a frame begun on the screen stays there. The map
+    // closed between the game's camera sets of a frame - its first two left as the game's (third person), the last one
+    // ours - and that frame went to the left eye as play: Link from behind in one eye for a frame, at most closes of
+    // the map in Stereo (eyes-stereo's after_minus, 2026-12-18; both eyes in Multiview)
+    // SAVAGEWIND_VR_WORLD_LATCH=0: as before, to compare
+    static _Atomic uint64_t screen_frame = ~0ull;
+    static int latch = -1;
+    if (latch < 0) latch = !(getenv("SAVAGEWIND_VR_WORLD_LATCH") && *getenv("SAVAGEWIND_VR_WORLD_LATCH") == '0');
+    // The frame held off is not shown either: on the virtual screen it was the game's own camera (Link from behind)
+    // for a frame between the map and play (eyes-mono's after_minus, 2026-12-18): the game's thread marks it (held_tl)
+    if (v && latch && screen_frame == frame) v = false, why = NULL, held_tl = true;
+    else if (!v) screen_frame = frame;
+    kept_frame = frame, kept_asks = 0, kept = v;
     static const char *said = "";
     if (!v && why && strcmp(why, said) && framepace_in_event()) {   // (why: only once the game is up and in play)
         LOG("[vr] event %s on the virtual screen: %s\n", framepace_event_name() ? framepace_event_name() : "?", why);
@@ -412,8 +480,13 @@ static bool world_view(const char **why) {
     if (!vr_enabled() || !vr_session_running()) return false;
     // Enter the virtual screen when an NPC conversation starts, before MessageDialog's first draw. Switching from
     // the eye picture only once its layout is drawing made the text and choices disappear from the presented image.
+    // The talks' names start Npc_ or NPC_ (Kakariko's painter: NPC_artist_009; with only Npc_ it went to the
+    // screen a moment late, on "a dialogue": tools/vr/test_vr_talk.py). SAVAGEWIND_VR_NPC_CASE=0: Npc_ only, to compare
+    static int any_case = -1;
+    if (any_case < 0) any_case = !(getenv("SAVAGEWIND_VR_NPC_CASE") && *getenv("SAVAGEWIND_VR_NPC_CASE") == '0');
     const char *event = framepace_in_event() ? framepace_event_name() : NULL;
-    if (event && (!strncmp(event, "Npc_", 4) || strstr(event, "Talk"))) return *why = "an NPC dialogue", false;
+    if (event && ((any_case ? !strncasecmp(event, "npc_", 4) : !strncmp(event, "Npc_", 4)) || strstr(event, "Talk")))
+        return *why = "an NPC dialogue", false;
     if (framepace_dialogue_ui()) return *why = "a dialogue", false;
     if (framepace_in_event()) {
         if (events_mode() == EV_SCREEN) return *why = "the events' mode is screen", false;
@@ -505,6 +578,14 @@ static XrPosef to_xr(vr_pose p) {
     return r;
 }
 
+// (exec.c foveated rendering) where each eye's axis falls in its picture, fractions from the top left: the middle of
+// the finely shaded part. Multiview's eyes share the union field, and each one's axis falls at the same place in it
+static _Atomic float fov_centre[2][2] = {{0.5f, 0.5f}, {0.5f, 0.5f}};
+void vr_fov_centre(int eye, float *fx, float *fy) {
+    eye = eye == 1;
+    *fx = fov_centre[eye][0], *fy = fov_centre[eye][1];
+}
+
 // both eyes at the time the frame being made should be shown
 static XrTime located_t;   // (that time, for the frame's view: xr_vulkan.c compares it with the time it is shown at)
 static bool locate(XrView v[2]) {
@@ -519,6 +600,17 @@ static bool locate(XrView v[2]) {
     uint32_t n = 0;
     if (XR_FAILED(xrLocateViews(s, &li, &vs, 2, &n, v)) || n != 2) return false;
     return (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
+}
+
+// one of ours handed back: the same eye and the same way of looking (the game may put its at point at another distance
+// along the line, and the up vector is left out: it can renormalise them)
+static bool same_view(const float *a, const float *b) {
+    for (int i = 0; i < 3; i++)
+        if (fabsf(a[i] - b[i]) > 1e-3f) return false;
+    float da[3] = {a[3] - a[0], a[4] - a[1], a[5] - a[2]}, db[3] = {b[3] - b[0], b[4] - b[1], b[5] - b[2]};
+    float la = sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]), lb = sqrtf(db[0] * db[0] + db[1] * db[1] + db[2] * db[2]);
+    if (la < 1e-6f || lb < 1e-6f) return false;
+    return (da[0] * db[0] + da[1] * db[1] + da[2] * db[2]) / (la * lb) > 0.999999f;
 }
 
 static bool near9(const float *a, const float *b) {
@@ -544,12 +636,20 @@ void vr_camera_lookat(float *f) {
     if (!vr_world_view()) {
         extern bool vr_quick_menu_open(void), framepace_quick_ui(void);
         if (vr_quick_menu_open() || framepace_quick_ui()) quick_held = true;
-        c.out_ok = false;
+        c.out_ok = false, c.outs_n = 0;
         c.fp_now = false;   // (menus: Link's model as the game has it, the inventory's too)
+        c.cam_left = true;
         return;
     }
     pthread_mutex_lock(&lock);
-    if (!(c.out_ok && near9(f, c.out))) memcpy(c.game, f, sizeof c.game);  // (else: ours, the game's is kept)
+    // (else: ours, the game's is kept). Not only the last one written: the game hands back the camera of another of its
+    // calls - the other eye's, an earlier camera of the frame - and that, taken as the game's own, had the head's turn
+    // put on it again: in third person, with the head turned, the view swung between the game's way plus the head's turn
+    // and plus twice it, frame to frame and eye to eye ("the rotation is broken", 26.2's tester; first person takes its
+    // place from Link and showed less)
+    bool ours = c.out_ok && same_view(f, c.out);
+    for (int i = 0; !ours && i < c.outs_n; i++) ours = same_view(f, c.outs[i]);
+    if (!ours) memcpy(c.game, f, sizeof c.game);
     XrView v[2];
     if (!locate(v)) {
         pthread_mutex_unlock(&lock);
@@ -681,6 +781,7 @@ void vr_camera_lookat(float *f) {
             fabsf(remainderf(yaw_used - c.anchor_turn_yaw, 2 * VR_PI)) < 0.35f)   // (a cut, a lock-on snap: fresh)
             yaw_used = c.anchor_turn_yaw;
     }
+    c.view_yaw = yaw_used;
     double lp[3];
     c.fp_now = false;
     if (fp && control_cell_get(&control_cell_player_pos, lp)) {
@@ -710,8 +811,8 @@ void vr_camera_lookat(float *f) {
             static float back = 0.15f;
             if (on < 0) {
                 on = !(getenv("SAVAGEWIND_VR_CLIMB_EYE") && *getenv("SAVAGEWIND_VR_CLIMB_EYE") == '0');
-                back = env_f("SAVAGEWIND_VR_CLIMB_BACK", 0.15f, 0.05f, 0.5f);
-                LOG("[vr] climb camera: %.2f m behind Link's head (SAVAGEWIND_VR_CLIMB_BACK)\n", back);
+                back = env_f("SAVAGEWIND_VR_CLIMB_BACK", 0.12f, 0.05f, 0.5f);
+                LOG("[vr] climb camera: at Link's eyes, %.2f m back from the wall (SAVAGEWIND_VR_CLIMB_BACK)\n", back);
             }
             extern bool vr_player_flags(uint32_t *f);
             extern bool vr_skel_facing(float *yaw);
@@ -723,7 +824,14 @@ void vr_camera_lookat(float *f) {
             last = now;
             w += ((climbing ? 1.0f : 0.0f) - w) * (1 - expf(-(dt > 0.5f ? 0.5f : dt) / 0.2f));
             if (w > 0.001f && vr_skel_facing(&face)) {
-                vr_vec3 behind = vr_v3((float)lp[0] - sinf(face) * back, geye.y, (float)lp[2] - cosf(face) * back);
+                // (from his head bone as animated, not from his feet at standing height: climbing he hangs with his
+                // head lower and nearer the wall, and the eye sat 0.38 m over it and 0.32 m back - "the head very far
+                // from the body", 2026-11-26; now at his eyes, `back` off the wall. Without the bone, as before)
+                extern bool vr_skel_head_world(float out[3]);
+                float hw[3];
+                vr_vec3 behind = vr_skel_head_world(hw)
+                    ? vr_v3(hw[0] - sinf(face) * back, hw[1] + 0.08f + vr_opt(VR_OPT_HEIGHT) / 100.0f, hw[2] - cosf(face) * back)
+                    : vr_v3((float)lp[0] - sinf(face) * back, geye.y, (float)lp[2] - cosf(face) * back);
                 geye = vr_v3_add(geye, vr_v3_scale(vr_v3_sub(behind, geye), w));
                 c.climb_eye = w;
             } else {
@@ -735,10 +843,34 @@ void vr_camera_lookat(float *f) {
         // third person: the game's camera moved toward Link's head or away from it (BetterVR's ThirdPlayerDistance;
         // the Options page's Third-person distance, % of the game's own), along the line between them
         int k = vr_opt(VR_OPT_THIRD_DISTANCE);
-        if (k > 0 && k != 100) {
-            vr_vec3 head = vr_v3((float)lp[0], (float)lp[1] + 1.5f, (float)lp[2]);
-            geye = vr_v3_add(head, vr_v3_scale(vr_v3_sub(geye, head), k / 100.0f));
+        vr_vec3 head = vr_v3((float)lp[0], (float)lp[1] + 1.5f, (float)lp[2]);
+        // P14, Options > VR > Camera through walls: the game pulls its camera in along that line when something is in
+        // the way (a wall, a tree, the ground behind Link), and the view jumps toward him. With it on the camera keeps
+        // the distance it had in the last 2 s while nothing pulled it in: a camera more than 10% nearer than that is
+        // put back to it along the same line (it may then be inside the wall: the player's choice)
+        if (vr_opt(VR_OPT_THIRD_NO_COLLISION) == 1) {
+            // (the free distance: the longest of the last 2 s's unpulled ones; while the camera stays pulled in - a
+            //  wall behind Link for 10 s - the last free one is kept: the game's 6-6.7 m, pulled to 2.07 by a rock)
+            vr_vec3 off = vr_v3_sub(geye, head);
+            float d = vr_v3_len(off), free_d = 0;
+            double now_s = plat_now_ns() / 1e9;
+            for (int i = 0; i < 64 && i < c.tp_n; i++)
+                if (now_s - c.tp_t[i] < 2.0 && c.tp_dist[i] > free_d) free_d = c.tp_dist[i];
+            if (free_d > 0) c.tp_free = free_d;
+            else free_d = c.tp_free;
+            bool pulled = d > 0.05f && free_d > 0 && d < free_d * 0.9f;
+            if (getenv("SAVAGEWIND_VR_TRACE_WALLS") && (c.tp_n + (int)c.tp_unpushed) % 60 == 0)
+                LOG("[vr] third person: the camera %.2f m from Link's head, free %.2f: %s\n", d, free_d,
+                    pulled ? "put back" : "as the game has it");
+            if (pulled) {
+                geye = vr_v3_add(head, vr_v3_scale(off, free_d / d));
+                c.tp_unpushed++;
+            } else {
+                int at = c.tp_n++ % 64;
+                c.tp_dist[at] = d, c.tp_t[at] = now_s;
+            }
         }
+        if (k > 0 && k != 100) geye = vr_v3_add(head, vr_v3_scale(vr_v3_sub(geye, head), k / 100.0f));
     }
     // roomscale (BetterVR's): Link walked toward the head since the last camera: the neutral head follows him, so the
     // eye stays where the player's head is in the world while his body catches up. Only his step toward the head, and
@@ -817,6 +949,9 @@ void vr_camera_lookat(float *f) {
     }
     memcpy(c.out, f, sizeof c.out);
     c.out_ok = true;
+    memmove(c.outs[1], c.outs[0], sizeof c.outs - sizeof c.outs[0]);
+    memcpy(c.outs[0], f, sizeof c.outs[0]);
+    if (c.outs_n < 8) c.outs_n++;
     { extern void vr_sync_note_out(const float *); vr_sync_note_out(f); }
     // the frustum. In stereo, the eye's own field, off-centre as it is (narrower on the nose's side: SAVAGEWIND_VR_
     // ASYMMETRIC=0 for the symmetric one), widened to the window's shape about its centre: the game's projection gets
@@ -857,6 +992,12 @@ void vr_camera_lookat(float *f) {
         if (tx / ty < wa) tx = ty * wa;
         else ty = tx / wa;
         c.tan_x = tx, c.tan_y = ty, c.off_x = cx, c.off_y = cy;
+        {   // where the eye's own axis (tangent 0) falls in its picture, fractions from the top left (foveation's middle)
+            float fx = 0.5f - cx / (2 * tx), fy = 0.5f + cy / (2 * ty);
+            if (fx < 0.2f || fx > 0.8f || fy < 0.2f || fy > 0.8f) fx = fy = 0.5f;
+            for (int e = 0; e < 2; e++)
+                if (e == eye || eye < 0 || uni) fov_centre[e][0] = fx, fov_centre[e][1] = fy;
+        }
         c.cur = (vr_view){.world = true,
                           .eye = eye,
                           .pair_id = eye >= 0 ? vr_pair_id(&c.pair) : 0,
@@ -926,7 +1067,8 @@ bool vr_persp_offset(float *x, float *y) {
 //
 // The stamina wheel (its caller, 1.9.0 main+0xe1ad80, asks for a spot 1.8 m above Link's feet): in first person that is
 // in his head, by the eye, and the wheel went anywhere. It stays under the hearts there, as BetterVR's
-// hook_FixStaminaGaugeScreenPosition (layout -482, +170)
+// hook_FixStaminaGaugeScreenPosition (layout -482, +170), but further right: there it sat on the champions' abilities
+// (Mipha's Grace and its count) under the rune and the d-pad, which a save past the Divine Beasts shows (2026-11-28)
 #define VR_UI_STAMINA 0x7000e1ad80ull
 void vr_ui_project(float *xy, uint64_t caller, const float *half) {
     static int on = -1;
@@ -937,7 +1079,7 @@ void vr_ui_project(float *xy, uint64_t caller, const float *half) {
         bool fp = c.fp_now;
         if (fp) c.ui_stamina++;
         pthread_mutex_unlock(&lock);
-        if (fp && half && half[0] > 1 && half[1] > 1) xy[0] = -482.0f / half[0], xy[1] = 170.0f / half[1];
+        if (fp && half && half[0] > 1 && half[1] > 1) xy[0] = -400.0f / half[0], xy[1] = 170.0f / half[1];
         return;
     }
     extern bool vr_hud_panel(float *dist, float *w, float *aspect);
@@ -953,6 +1095,7 @@ void vr_ui_project(float *xy, uint64_t caller, const float *half) {
     if (isfinite(x) && isfinite(y)) xy[0] = x, xy[1] = y;
 }
 uint64_t vr_ui_projected(void) { return c.ui_projected; }
+uint64_t vr_third_unpushed(void) { return c.tp_unpushed; }
 uint64_t vr_ui_stamina(void) { return c.ui_stamina; }
 
 bool vr_persp(float *tan_fovy, float *aspect) {
@@ -975,6 +1118,17 @@ void vr_present_mark(void) {
     }
     vr_view v = c.cur;
     v.world = v.world && c.cam_set && vr_world_view();  // (a frame without a camera of its own: the screen)
+    if (v.world && c.cam_left) {   // (vr_world_view's latch keeps it from happening: test_vr_menu_flicker.py counts it)
+        static unsigned mixed;
+        LOG("[vr] a frame with the game's camera in it went to the eyes as play (%u)\n", ++mixed);
+    }
+    c.cam_left = false;
+    // the frame the latch held off the world: not shown (SAVAGEWIND_VR_WORLD_HOLD=0: shown on the screen, to compare)
+    static int hold_on = -1;
+    if (hold_on < 0) hold_on = !(getenv("SAVAGEWIND_VR_WORLD_HOLD") && *getenv("SAVAGEWIND_VR_WORLD_HOLD") == '0');
+    v.hold = hold_on && !v.world && held_tl;
+    if (v.hold) { static unsigned held; if (held++ < 50) LOG("[vr] a frame between the screen and play not shown (%u)\n", held); }
+    held_tl = false;
     if (stereo_on() && vr_sync_mode() && c.q_count >= QUEUE - 1) {   // (no room for a whole pair: the oldest pair goes)
         int drop = c.q_count >= 2 && c.q[c.q_head].eye == 0 && c.q[(c.q_head + 1) % QUEUE].eye == 1 ? 2 : 1;
         c.q_head = (c.q_head + drop) % QUEUE;
@@ -1070,12 +1224,19 @@ uint64_t vr_skel_first_frames(void) { return c.skel_first_frames; }
 // vr_skel.c: the last camera was set in first person (the eye in Link's head)
 bool vr_first_person_now(void) { return c.fp_now; }
 float vr_eye_height_used(void) { return c.eye_used; }
+// the `vr` command: the world eye last written (the view's place)
+bool vr_eye_world(float out[3]) {
+    if (!c.out_ok) return false;
+    out[0] = c.view_out[0], out[1] = c.view_out[1], out[2] = c.view_out[2];
+    return true;
+}
 float vr_climb_eye(void) { return c.climb_eye; }
 
 // vr_skel.c: a tracking-space pose in the game's world, with the anchor the last camera used (false before one)
 // vr_skel.c: the way the head looks in the game's world, flat (radians, the game's yaw: x = sin, z = cos), from the
 // last camera - first person only
 uint64_t vr_kept_turns(void) { return c.kept_turns; }
+float vr_view_yaw(void) { return c.view_yaw; }
 
 bool vr_view_heading(float *yaw) {
     pthread_mutex_lock(&lock);
@@ -1115,7 +1276,11 @@ bool vr_tracking_to_world(const vr_pose *in, vr_pose *out) {
         const double *alp = pair ? c.pair_anchor_lp : c.anchor_lp;
         bool alp_ok = pair ? c.pair_anchor_lp_ok : c.anchor_lp_ok;
         *out = vr_xr_to_game_pose(*an, *in);
-        if (now && alp_ok) {
+        // (Link's step since the anchor, carried to the hands so they do not trail his body - not in a pair's right
+        // frame: its view is drawn from the left frame's place, and carried, the hands went half a step ahead of it
+        // there while walking, somewhere else in each eye: "crosseyed hands when moving", 26.2's tester;
+        // test_vr_stereo_sync.py --walk, 10-12 samples apart before)
+        if (now && alp_ok && !pair) {
             vr_vec3 d = vr_v3((float)(lp[0] - alp[0]), (float)(lp[1] - alp[1]), (float)(lp[2] - alp[2]));
             if (vr_v3_len(d) < 2.0f) out->p = vr_v3_add(out->p, d);   // (a warp or a reload: no carry)
         }
@@ -1131,6 +1296,17 @@ bool vr_neutral_heading(float *heading) {
     if (ok) *heading = vr_quat_heading(c.neutral.q);
     pthread_mutex_unlock(&lock);
     return ok;
+}
+
+// vr_skel.c (the game's thread, at a model's skeleton): the eye of the frame in progress and its pair's id,
+// without choosing it (a frame's eye is chosen by its clock step, before its updates: vr_pair.h); -1 out of stereo play
+int vr_frame_eye_peek(uint64_t *pair) {
+    if (!vr_world_view() || !stereo_on()) return -1;
+    pthread_mutex_lock(&lock);
+    int eye = c.pair.open ? c.pair.eye : c.pair.next;
+    *pair = c.pair.open || eye ? c.pair.id : c.pair.serial + 1;
+    pthread_mutex_unlock(&lock);
+    return eye;
 }
 
 // exec.c (the game's thread, translating the frame's commands): the eye the frame in progress is drawn for, in play in
@@ -1205,6 +1381,18 @@ bool vr_job_skip_doubled(void) {
     static _Atomic uint64_t n;
     if (n++ == 0) LOG("[vr] stereo: actors' job-push skips doubled (two game frames a moment)\n");
     return true;
+}
+
+// exec.c (the game's thread, translating the frame's commands): the field of the eye being drawn, in tangents - its
+// centre (cx, cy: the off-centre eye's) and half-size (tx, ty). false out of stereo play's world view, and in synchronous
+// stereo / multiview (one game frame for both eyes)
+bool vr_eye_field(float *cx, float *cy, float *tx, float *ty) {
+    if (!vr_world_view() || !stereo_on() || vr_sync_mode()) return false;
+    pthread_mutex_lock(&lock);
+    bool ok = c.cur.world && c.tan_x > 0 && c.tan_y > 0;
+    if (ok) *cx = c.off_x, *cy = c.off_y, *tx = c.tan_x, *ty = c.tan_y;
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 // mvec.c (TAA, the game's thread at the frame's composite): the offset vr_persp_offset gives the frame being drawn

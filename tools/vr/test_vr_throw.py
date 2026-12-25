@@ -33,8 +33,13 @@ def script():
             '%.2f value %s 1' % (t + 3.5, SQUEEZE_L),
             '%.2f value %s 0' % (t + 3.75, SQUEEZE_L),           # select the Remote Bomb (L)
             '%.2f hand left -0.15 1.2 0.12 0 0 0' % (t + 3.9),
-            '%.2f value %s 1' % (t + 5.5, TRIGGER_R),            # A: bring out a bomb
-            '%.2f value %s 0' % (t + 5.8, TRIGGER_R),
+            # (since Savage Wind 0.7.1 the bomb is already over Link's head once the rune is chosen: this first press is
+            #  the throw's, so the hand swings through it too; the presses after it find nothing to throw or lift again)
+            '%.2f value %s 1' % (t + 5.5, TRIGGER_R),            # A: bring out a bomb, or arm the throw
+            '%.2f hand right 0.25 1.3 -0.3 0 0 0' % (t + 5.5),
+            '%.2f hand right 0.95 1.35 -0.4 0 0 0' % (t + 5.85),
+            '%.2f value %s 0' % (t + 5.84, TRIGGER_R),           # let go while the hand is still swinging
+            '%.2f hand right 0.25 1.3 -0.3 0 0 0' % (t + 6.5),
             '%.2f value %s 1' % (t + 7.0, TRIGGER_R),            # A again: lift it into the carrying action
             '%.2f value %s 0' % (t + 7.15, TRIGGER_R),
             '%.2f value %s 1' % (t + 8.0, TRIGGER_R),            # arm the throw while carrying
@@ -57,17 +62,38 @@ def main():
     game, proc, log = re_run.boot(a.save, a.out, env, script())
     carrying = carried = throws = 0
     try:
-        now = lambda: game.cmd('vr', ok=False).get('frames', 0) / 90.0  # noqa: E731
+        # (the script's clock is fake_xr's: its display time since the first frame. The game's `vr` frames / 90 only
+        # matched it in Stereo; with Multiview the default (2026-12-12) the sample came after the script's round)
+        flog = os.path.join(a.out, 'fake_xr.log')
+        first = [None]
+
+        def now():
+            with open(flog, 'rb') as f:
+                if first[0] is None:
+                    m = re.search(rb'display_time (\d+)', f.read())
+                    first[0] = int(m.group(1)) if m else None
+                f.seek(max(0, os.path.getsize(flog) - 4096))
+                m = re.findall(rb'display_time (\d+)', f.read())
+            return (int(m[-1]) - first[0]) / 1e9 if m and first[0] is not None else 0.0
         base = (int(now() // 40) + 1) * 40
-        while now() < base + 7.5:
-            time.sleep(0.1)
-        st = game.cmd('vr', ok=False)
-        shot = os.path.relpath(os.path.join(os.path.abspath(a.out), 'carry.png'), re_run.T.TREE).replace(os.sep, '/')
-        game.cmd('shot', shot, ok=False)
-        carrying, carried = int(st.get('carrying', 0)), int(st.get('carried_frames', 0))
-        while now() < base + 10.0:
-            time.sleep(0.1)
-        throws = int(game.cmd('vr', ok=False).get('hand_throws', 0))
+        # (up to three of the script's rounds, 40 s apart: now and then the first round's rune press (L) is not taken
+        # by the game and no bomb comes out - seen in Mono on 2026-12-14 at builds that had passed, so not a code
+        # change; the next round takes it)
+        for rnd in range(3):
+            while now() < base + 7.5:
+                time.sleep(0.1)
+            st = game.cmd('vr', ok=False)
+            if rnd == 0 or not carried:
+                shot = os.path.relpath(os.path.join(os.path.abspath(a.out), 'carry.png'), re_run.T.TREE).replace(os.sep, '/')
+                game.cmd('shot', shot, ok=False)
+            carrying, carried = int(st.get('carrying', 0)), int(st.get('carried_frames', 0))
+            while now() < base + 10.0:
+                time.sleep(0.1)
+            throws = int(game.cmd('vr', ok=False).get('hand_throws', 0))
+            print('round %d: carried frames %d, throws %d' % (rnd + 1, carried, throws), flush=True)
+            if carried and throws:
+                break
+            base += 40
     finally:
         perf_routes.stop_game(game, proc, log)
 

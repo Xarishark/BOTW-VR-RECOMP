@@ -2,12 +2,12 @@
 
 `savagewind <command>` does what the start screen and Savage Wind Configuration do, without a window, so scripts
 and other launchers can drive Savage Wind. `savagewind help` lists the commands and `savagewind help <command>`
-explains one. A first argument that isn't a command keeps its old meaning (the game files folder), and `--play`,
-`--config` and the other flags work as before.
+explains one. A first argument that isn't a command keeps its old meaning (the game files folder), and `--play`
+(`--skip-launcher` / `--no-launcher`), `--config` and the other flags work as before.
 
 | Command | What it does | Exit status |
 |---|---|---|
-| `setup [<folder>]` (`install`, `build`) | Sets the game files up from a folder with the extracted `exefs/` and `romfs/` (and the DLC's RomFS), as **Set up game files** does: checks, copies, builds the game code, and precompiles the shaders when that option is on. With no folder, builds the game code again from the copy already set up. | 0 ready, 1 failed, 130 stopped |
+| `setup [<folder> \| <file.nup>] [--to <place>]` (`install`, `build`) | Sets the game files up from a folder with the extracted `exefs/` and `romfs/` (and the DLC's RomFS), or from a [NUP file](game-files.md#a-nup-file), as **Set up game files** does: checks, copies, builds the game code, and precompiles the shaders when that option is on. With no folder, builds the game code again from the copy already set up. `--to` keeps the game files in a folder of Savage Wind's own inside that one, on another disk for example; with no folder to set up from, it moves the copy there. | 0 ready, 1 failed, 130 stopped |
 | `run [--profile <name>]` (`play`) | Starts the game. Fails without opening anything when the game files aren't ready. `--profile` switches the save profile first (it stays active, as on the Saves tab). | the game's |
 | `status` | Whether the game files are ready, their version, the main build ID and the DLC. | 0 ready |
 | `verify` | Every check in full: the files and their version, every RomFS file and byte, the movies, the game code, and the DLC read through. | 0 all fine |

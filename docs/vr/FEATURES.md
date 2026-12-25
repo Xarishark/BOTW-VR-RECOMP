@@ -13,7 +13,7 @@ En español: [FEATURES.es.md](FEATURES.es.md).
   the game window and `savagewind.log` if you can.
 - **Origin**: BVR from BetterVR, Mod this mod's own, SW Savage Wind's.
 
-Summary: 193 features; implemented 173, AI validated 145, human validated 4, failing in the headset 1.
+Summary: 205 features; implemented 189, AI validated 180, human validated 4, failing in the headset 1.
 
 ## V. Headset and picture
 
@@ -27,16 +27,17 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | V06 | Each eye's own field of view (asymmetric) | Mod | ✅ | ✅ | ⬜ | The picture sharp to its edges, not stretched looking sideways |
 | V07 | The world at normal speed in stereo | Mod | ✅ | ✅ | ⬜ | Grass, water and people move at normal speed |
 | V08 | Eye resolution (1080 to 2160; 1440 by default), applied live | Mod | ✅ | ✅ | ⬜ | Options > VR > Eye resolution in play: sharper or faster at once, no restart |
-| V09 | Render scale (Video > Advanced) sharpens the picture | SW | ✅ | ⬜ | ⬜ | Set it to 150%: sharper, fewer fps |
+| V09 | Render scale (Video > Advanced) sharpens the picture (the scene at 1.5x with 150%: test_vr_video.py) | SW | ✅ | ✅ | ⬜ | Set it to 150%: sharper, fewer fps |
 | V10 | TAA in stereo (a history per eye) | Mod | ✅ | ✅ | ⬜ | Anti-aliasing TAA: no ghost of one eye in the other, smooth edges |
 | V11 | No depth of field or lens flare in VR (the flare's glare, ghost discs and streak skipped: test_vr_eye_match.py at Kakariko at noon) | BVR | ✅ | ✅ | ⬜ | Look at the sun and far away: no flares (no coloured discs), no blur, both eyes alike |
 | V12 | The monitor window shows the left eye only | Mod | ✅ | ✅ | ⬜ | Look at the monitor: it does not flicker between eyes |
 | V13 | The sun's shadows steady in both eyes | Mod | ✅ | ✅ | ⬜ | Tree shadows do not flicker |
 | V14 | Video rows that do nothing in VR hidden | Mod | ✅ | ✅ | ⬜ | Options > Video: no fullscreen, monitor, field of view, frame rate, VSync |
-| V15 | Depth for reprojection (SAVAGEWIND_VR_DEPTH=1) | BVR | 🟡 | ✅ | ⬜ | Off by default: with Virtual Desktop the GPU device was lost |
+| V15 | Depth for reprojection (SAVAGEWIND_VR_DEPTH=1): each eye's depth with its projection view, in Stereo and (since 2026-12-12) Multiview - the right eye its own, the left one's seen from it (test_vr_depth.py, fake_xr saving each eye's depth) | BVR | 🟡 | ✅ | ⬜ | Off by default: with Virtual Desktop the GPU device was lost; to try with another runtime (SteamVR, Meta Link): SAVAGEWIND_VR_DEPTH=1, turn the head fast, the world less wobbly at the edges |
 | V16 | The session lost (headset off, Virtual Desktop closed): goes on flat | Mod | ✅ | ✅ | ⬜ | Close Virtual Desktop while playing: the game goes on on the monitor |
-| V17 | Snapdragon GSR upscaler (single pass, no history) | Mod | ✅ | ⬜ | ⬜ | Video > Advanced > Upscaler: Snapdragon GSR, a smaller Render scale: sharp edges, no ghosting |
+| V17 | Snapdragon GSR upscaler (single pass, no history; test_vr_video.py) | Mod | ✅ | ✅ | ⬜ | Video > Advanced > Upscaler: Snapdragon GSR, a smaller Render scale: sharp edges, no ghosting |
 | V18 | Performance rows on the VR page (FPS overlay, render scale, upscaler, its mode or Dynamic, anti-aliasing) | Mod | ✅ | 🟡 | ⬜ | Options > VR: change them in play with the FPS overlay on and watch the frame rate move |
+| V19 | Stereo: torch and fire light at the same place in both eyes (each eye's off-centre field given to the local lights; SAVAGEWIND_VR_RAY_FIX=0: as the game has it) | Mod | ✅ | ✅ | ⬜ | Kakariko at night: the lanterns light the same side in each eye |
 
 ## P. View and camera
 
@@ -55,8 +56,9 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | P11 | Swimming: the eye above the water | BVR | ✅ | ✅ | ⬜ | Swim: the eye just above the surface, following Link's head |
 | P12 | The scope (Sheikah Slate) on the virtual screen, with its zoom | BVR | ✅ | ✅ | ⬜ | Right stick click held: the scope on the flat screen; let go: the world |
 | P13 | Shrine doors and LinkTag actors in stereo | BVR | ✅ | ✅ | ⬜ | Enter a shrine: the door opens normally |
-| P14 | Third-person camera without collision where it gets in the way | BVR | 🟡 | ⬜ | ⬜ | Only the distance is done; walls still push the camera |
-| P15 | The camera riding a sand seal | BVR | ❌ | ⬜ | ⬜ | Not done |
+| P14 | Third-person camera through walls (Options > VR > Camera through walls, off by default): when the game pulls its camera in toward Link for a wall, a tree or the ground behind him, it keeps its free distance (test_vr_through_walls.py: 2.1 m pulled in by a rock, 6.8 m with it on) | Mod | ✅ | ✅ | ⬜ | Third person, back up against a wall or a cliff: the camera stays where it was instead of jumping to his back |
+| P15 | The camera riding a sand seal (the eye follows Link's head as on foot; the grip does not grab there - A would jump, as BetterVR; test_vr_gestures: unit only, a seal is never in the same place to test in the game) | BVR | 🟡 | 🟡 | ⬜ | Grab a sand seal's harness in the Gerudo Desert: the view stays in Link's head, the grips do not make him jump |
+| P16 | Third person with the head turned: the view turned once, not twice (our camera told apart from the game's by eye and direction) | Mod | ✅ | ✅ | ⬜ | Third person, look to a side and turn with the right stick: both eyes join, the view does not swing |
 
 ## B. Body and hands
 
@@ -68,11 +70,14 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | B04 | Elbows down, no "chicken wings" | Mod | ✅ | ✅ | ⬜ | Hands ahead at chest height: elbows down |
 | B05 | Controller markers in menus and third person | Mod | ✅ | ✅ | ⬜ | In a menu: a pale blue disc at each hand. Options > VR > Show the controllers |
 | B06 | What Link holds is read from the game | Mod | ✅ | ✅ | ⬜ | Equip a sword, bow, shield: the gestures know what you hold |
-| B07 | Torches, Bokoblin arms and branches as weapons | BVR | ✅ | ⬜ | ⬜ | Pick up a torch or a Bokoblin arm: it is used as a sword |
-| B08 | Link's head keeps its shadow in first person | BVR | ❌ | ⬜ | ⬜ | Not done: the hidden head has no shadow |
+| B07 | Torches, Bokoblin arms and branches as weapons (test_vr_improvised.py: a torch and a tree branch in the hand, a cut turns their attack sensor on) | BVR | ✅ | ✅ | ⬜ | Pick up a torch or a Bokoblin arm: it is used as a sword |
+| B08 | Link's head hidden from the eyes in first person but not from the sun: its shadow keeps the head (the head's materials out of the camera's passes through their view options, as BetterVR's HeadVisibility; test_vr_head_shadow.py, Stereo and Multiview; fixed 2026-12-15: the shadow had lost its head) | BVR | ✅ | ✅ | ⬜ | Stand in the sun in first person and look at your shadow: it has a head; look down: no hair or face under the eye |
 | B09 | Link and his weapon do not fade with the camera near | BVR | ➖ | ✅ | ⬜ | Not needed: in first-person captures the hands and weapons are solid |
 | B10 | Natural arm poses while moving and turning the hands (elbow, shoulder, forearm roll) | Mod | ✅ | ✅ | ⬜ | Move the hands around, raise them overhead, turn the palms up and down: the elbows and shoulders look natural, nothing snaps (SAVAGEWIND_VR_ARM_RIG=0: the first rig, to compare) |
 | B11 | Link's hands and arms at the right depth in both eyes while turning (the right frame's skeleton placed with the pair's anchor) | Mod | ✅ | ✅ | ⬜ | Hold the hands ahead and turn with the stick: the hands stay single, not crossed or doubled |
+| B12 | Stereo: moving hands at the same place in both eyes (the controllers located once a pair; test_vr_hands_moving.py) | Mod | ✅ | ✅ | ⬜ | Move the hands quickly in front of you: never crossed or doubled |
+| B13 | Stereo: Link's body and gear posed once a pair, walking without flicker (SAVAGEWIND_VR_PAIR_POSE=0: off; test_vr_body_walk.py) | Mod | ✅ | ✅ | ⬜ | Walk looking down: legs, belt and torso steady in both eyes |
+| B14 | Worn weapons and shield keep the body's turn while running (no flicker; SAVAGEWIND_VR_BODY_OTHER_GATE=0: the old line; test_vr_body_run.py) | Mod | ✅ | ✅ | ⬜ | Sprint and run diagonally with a claymore and shield on the back: nothing appears and disappears |
 
 ## C. Controls (Quest layout)
 
@@ -106,13 +111,14 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | C26 | Left-handed mode (hands swapped) | BVR | ✅ | ✅ | ⬜ | Options > VR > Left-handed: everything to the other hand |
 | C27 | BetterVR's buttons (SAVAGEWIND_VR_CONTROLS=bettervr) | BVR | ✅ | ✅ | ⬜ | B jumps, A held runs |
 | C28 | Classic layout (SAVAGEWIND_VR_CONTROLS=classic) | Mod | ✅ | ✅ | ⬜ | Buttons as a gamepad, no gestures |
-| C29 | Index, WMR, Vive, Pico, Vive Cosmos and Steam Frame controllers | BVR | ✅ | ⬜ | ⬜ | Only with those controllers |
+| C29 | Index, WMR, Vive, Pico, Vive Cosmos and Steam Frame controllers (their bindings checked against the OpenXR spec's paths, the Pico and Cosmos extensions enabled: test_vr_controllers.py; their buttons not driven) | BVR | ✅ | 🟡 | ⬜ | Only with those controllers |
 | C30 | A gamepad still works next to the VR controllers | Mod | ✅ | ✅ | ⬜ | Connect an Xbox controller: it plays too |
 | C31 | Stick dead zone | BVR | ✅ | ✅ | ⬜ | Options > VR > Stick dead zone: raise it if Link walks on his own |
 | C32 | Fix controller rotation (Meta's Oculus runtime) | BVR | ✅ | 🟡 | ⬜ | Options > VR > Fix controller rotation: Automatic turns it on with the Oculus runtime |
 | C33 | No "nothing to draw" head shake | BVR | ✅ | ✅ | ⬜ | Without a bow, the right grip or trigger does not make Link shake his head |
-| C34 | Ladders handled specially (up and down whatever the view) | BVR | ✅ | 🟡 | ⬜ | On a ladder, look to a side and push forward: Link climbs (the turn checked on flat ground, not yet on a ladder) |
-| C35 | A quick menu does not turn the view (the right stick picks in it) | Mod | ✅ | 🟡 | ✅ | Hold the runes or weapons menu, push the right stick to the sides, let go: the view looks where it did |
+| C34 | Ladders: up and down whatever the view. On a real ladder (Gerudo Highlands, test_vr_ladder_real.py) the game climbs with forward wherever the head looks (0, 90, -90, 180 degrees); BetterVR's stick turn stopped the climb looking 90 degrees aside and is off since 2026-12-12 (SAVAGEWIND_VR_LADDER=1: on) | BVR | ✅ | ✅ | ⬜ | On a ladder, look to a side and push forward: Link climbs |
+| C35 | A quick menu does not turn the view (the right stick picks in it; test_vr_quickmenu_view.py: the weapons' menu picked with the stick, closed with it pushed, the view where it was) | Mod | ✅ | ✅ | ✅ | Hold the runes or weapons menu, push the right stick to the sides, let go: the view looks where it did |
+| C36 | Climbing (Quest layout): A stays A (take an apple), B lets go | Mod | ✅ | ✅ | ⬜ | Hang on a tree with an apple near: A takes it, Link does not drop |
 
 ## G. Gestures and body slots
 
@@ -130,7 +136,7 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | G10 | Physical parry: a quick push of the left hand while guarding | BVR | ✅ | ✅ | ⬜ | Shield up, push the left hand ahead: parry |
 | G11 | Guard by raising the shield hand | BVR | ✅ | ✅ | ⬜ | Options > VR > Raise the left hand to guard; hand in front of the chest: guards |
 | G12 | A vibration at each body slot | BVR | ✅ | ✅ | ⬜ | Pass the hand over the shoulder: it vibrates |
-| G13 | The body slots' guide | BVR | ✅ | ✅ | ⬜ | Options > VR > Body slot guide: pale discs at the shoulders, hips and mouth when a hand is near |
+| G13 | The body slots' guide | BVR | ✅ | ✅ | ⬜ | Options > VR > Body slot guide: pale discs at the shoulders and hips when a hand is near (none at the mouth since 2026-11-29; the whistle still works) |
 | G14 | The shield aimed by the hand (the guard faces the view) | BVR | ➖ | ⬜ | ⬜ | Not needed if the guard follows the view (BetterVR sets it from Link's facing; here Link turns to the view to guard): guarding, does it block hits from the side you look at? |
 
 ## A. Combat
@@ -143,7 +149,7 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | A04 | It hits when swung, harder the faster | BVR | ✅ | ✅ | ⬜ | A soft swing and a hard one: different damage |
 | A05 | One hit per swing | BVR | ✅ | ✅ | ⬜ | Options > VR > One hit per swing: the same enemy is not hit twice |
 | A06 | Cutting trees | BVR | ✅ | ✅ | ⬜ | A chop at a tree: it falls |
-| A07 | A swing also plays Link's attack | Mod | ✅ | ✅ | ⬜ | Options > VR > Swings play Link's attack: off, it hits without the animation |
+| A07 | A swing also plays Link's attack | Mod | ✅ | ✅ | ⬜ | Options > VR > Swings play Link's attack (off by default since 2026-11-27: its animation moved Link's body under the hands - "four arms"): off, it hits without the animation |
 | A08 | Easy swings profile | BVR | ✅ | ✅ | ⬜ | Options > VR > Easy swings |
 | A09 | Two-handed weapons held with both hands | BVR | ✅ | ✅ | ⬜ | Options > VR > Two-handed grip; a claymore out, left grip on the hilt: the blade points at the other hand |
 | A10 | Lighting fires, cutting ropes by motion | BVR | ✅ | ⬜ | ⬜ | A torch to the grass; cut a rope |
@@ -156,9 +162,10 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | R02 | Trajectory arc (yellow dots) and its modes | BVR | ✅ | ✅ | ⬜ | Draw: the dots show; Options > VR > Bow trajectory: Full, Faint, Aiming dot only, Off |
 | R03 | The arrow stays on the bow while drawing | Mod | ✅ | ✅ | ⬜ | Draw: the arrow points at the bow, not anywhere |
 | R04 | No arrow when letting go of a bow menu | Mod | ✅ | ✅ | ⬜ | Bows menu, let go: no shot |
-| R05 | Slow motion jumping with the bow | SW | ✅ | ⬜ | ⬜ | Jump from high and draw: slow motion |
+| R05 | Slow motion jumping with the bow (test_vr_bow_slowmo.py: drawn by hand in the air, Link falls 0.7 m in a second against 22 m) | SW | ✅ | ✅ | ⬜ | Jump from high and draw: slow motion |
 | R06 | Aiming with the head | Mod | ✅ | ✅ | ⬜ | Options > VR > Aim the bow with your hands: off, arrows fly where you look |
 | R07 | The string follows the drawing hand | BVR | ✅ | ✅ | ⬜ | Draw: the string goes to your hand |
+| R08 | Multi-shot bows (Lynel, Savage Lynel): every arrow follows the hands' aim, the spread about the bow (test_vr_bow.py --others 2) | Mod | ✅ | ✅ | ⬜ | Shoot a Savage Lynel Bow with the head turned away: all arrows go along the bow |
 
 ## U. Runes
 
@@ -171,19 +178,19 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | U05 | Magnesis: the stick brings it near or far | Mod | ✅ | ✅ | ⬜ | Right stick up and down |
 | U06 | Magnesis: the view does not turn by itself | Mod | ✅ | ✅ | ⬜ | Move the object: the view stays |
 | U07 | Stasis, Cryonis, bombs | SW | ✅ | 🟡 | ⬜ | Use them as usual |
-| U08 | Magnesis: twist the wrist to spin the object | BVR | ❌ | ⬜ | ⬜ | Not done |
+| U08 | Magnesis: twist the wrist to spin the object (the grip held: it turns as the hand does; let go, it stays as left; test_vr_magnesis_spin.py) | BVR | ✅ | ✅ | ⬜ | Hold something with Magnesis, squeeze the grip and turn the wrist: it turns with the hand; let go of the grip: it stays turned (SAVAGEWIND_VR_MAGNESIS_SPIN=0: off) |
 
 ## I. Objects
 
 | ID | Feature | Origin | Implemented | AI validated | Human validated | How to test |
 |---|---|---|---|---|---|---|
-| I01 | Lifting objects | SW | ✅ | ⬜ | ⬜ | A at a pot or a small rock: he lifts it |
-| I02 | Throwing with the hand's velocity | BVR | ✅ | ⬜ | ⬜ | Carrying it: right trigger pressed, swing the hand and let go: it flies where you threw |
-| I03 | What you carry drawn in your hand(s) | BVR | ✅ | ⬜ | ⬜ | Carrying: small things in the right hand, big ones between the hands, scaled down |
+| I01 | Lifting objects (test_vr_throw.py) | SW | ✅ | ✅ | ⬜ | A at a pot or a small rock: he lifts it |
+| I02 | Throwing with the hand's velocity (test_vr_throw.py) | BVR | ✅ | ✅ | ⬜ | Carrying it: right trigger pressed, swing the hand and let go: it flies where you threw |
+| I03 | What you carry drawn in your hand(s) (test_vr_throw.py) | BVR | ✅ | ✅ | ⬜ | Carrying: small things in the right hand, big ones between the hands, scaled down |
 | I04 | The item windows: a chest's item, a new item, the inventory's description | Mod | ✅ | ✅ | ✅ | Open a chest; open the inventory: the boxes at the game's size and place |
-| I05 | Riding a horse | SW | ✅ | ⬜ | ⬜ | Mount and ride: the view follows |
-| I06 | Gliding, climbing, swimming | SW | ✅ | 🟡 | ⬜ | Try each |
-| I07 | Cooking, talking, shopping | SW | ✅ | ⬜ | ⬜ | Cook at a pot, buy at a shop |
+| I05 | Riding a horse (test_vr_ride_swim.py) | SW | ✅ | ✅ | ⬜ | Mount and ride: the view follows |
+| I06 | Gliding, climbing, swimming (climbing: test_vr_climb.py; swimming: test_vr_ride_swim.py; gliding: test_vr_glide.py, the jump in the air (the right stick up) opens it, ~3 m/s down, the stick steers, the eye in his head) | SW | ✅ | ✅ | ⬜ | Try each |
+| I07 | Cooking, talking, shopping (test_vr_talk.py: talking to Kakariko's painter on the virtual screen from its start, through with A, the world back; cooking and shops not yet driven by a test) | SW | ✅ | 🟡 | ⬜ | Cook at a pot, buy at a shop |
 | I08 | Soothing the horse: on horseback with nothing in hand, the right trigger (BetterVR 1.0.2) | BVR | ✅ | ✅ | ⬜ | Ride with no weapon out and pull the right trigger: the horse calms down, no weapon is drawn; with a weapon out it attacks |
 | I09 | Petting the horse: an empty hand patting low ahead (its neck) | Mod | ✅ | ✅ | ⬜ | Riding, pat the air low in front of you: Link pets the horse |
 
@@ -213,10 +220,11 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | H06 | Performance overlay in the headset | BVR | ✅ | ✅ | ⬜ | Video > Performance overlay: up and to the right |
 | H07 | VR options in the game | BVR | ✅ | ✅ | ⬜ | Pause > System > Options > VR |
 | H08 | Controls guide page | BVR | ✅ | ✅ | ⬜ | Options > VR > Controls guide: each button and gesture |
-| H09 | Dialogues and texts readable | SW | ✅ | ⬜ | ⬜ | Talk to someone: it reads well on the screen |
+| H09 | Dialogues and texts readable (test_vr_text.py: the pause menu on the virtual screen, 1374x772, its text sharp; an NPC dialogue takes the same screen from its start, test_vr_talk.py) | SW | ✅ | ✅ | ⬜ | Talk to someone: it reads well on the screen |
 | H10 | Screen markers placed on the floating HUD (names, targets) | BVR | ✅ | 🟡 | ⬜ | Lock on to an enemy, pin a map marker: the marker sits over the thing, not nearer the centre (HUD following the gaze) |
-| H11 | The stamina wheel placed for the floating HUD (first person: under the hearts) | BVR | ✅ | 🟡 | ⬜ | Sprint or climb in first person: the wheel under the hearts |
+| H11 | The stamina wheel placed for the floating HUD (first person: upper left, right of the champions' abilities; test_vr_stamina.py) | BVR | ✅ | ✅ | ⬜ | Sprint or climb in first person with a save past the Divine Beasts: the wheel beside the champions' icons, not over Mipha's Grace |
 | H12 | UI blending fixes | BVR | ➖ | ✅ | ⬜ | Not needed here: the HUD is split another way; captures look right |
+| H13 | VR loading tips: 16 tips of the headset's controls and gestures in the game's text language (SAVAGEWIND_VR_TIPS=0: the game's; test_vr_tips.py) | Mod | ✅ | ✅ | ⬜ | Load a save or warp: the loading screen shows a VR control tip in your language |
 
 ## E. Events and cutscenes
 
@@ -226,7 +234,7 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | E02 | Cutscenes always first person, third person or flat | BVR | ✅ | ✅ | ⬜ | Try each mode with an event (opening a chest) |
 | E03 | Black bars for cutscenes on the flat screen | BVR | ✅ | ✅ | ⬜ | Options > VR > Cutscene black bars |
 | E04 | Events without the frame rate drop (chests appearing, opening) | Mod | ✅ | ✅ | ⬜ | Clear a camp: the chest appears at a good frame rate |
-| E05 | Events that must run at 30 fps (Kohga) on the screen | SW+Mod | ✅ | ⬜ | ⬜ | Only if you get there |
+| E05 | Events that must run at 30 fps (Kohga) on the screen (test_vr_events.py held: the opening event held at 30 fps as Kohga's is, on the virtual screen at 30 frames a second) | SW+Mod | ✅ | ✅ | ⬜ | Only if you get there |
 
 ## O. Options, install and platform
 
@@ -238,45 +246,49 @@ Summary: 193 features; implemented 173, AI validated 145, human validated 4, fai
 | O04 | The VR options in Spanish | Mod | ✅ | ✅ | ⬜ | Language Spanish: all VR texts in Spanish |
 | O05 | The vr console command (status) | Mod | ✅ | ✅ | ⬜ | In-game console: vr |
 | O06 | Linux (AppImage with VR) | Mod | ✅ | 🟡 | ⬜ | Only with Linux and SteamVR / Monado / WiVRn |
-| O07 | Foveated rendering | BVR | ❌ | ⬜ | ⬜ | Not done (Virtual Desktop did not offer the extension) |
-| O08 | Spectator / recording view (wider, no HUD) | BVR | ❌ | ⬜ | ⬜ | Not done: the monitor shows the left eye |
+| O07 | Foveated rendering (Options > VR > Foveated rendering: Off, Low, Medium, High; a restart; experimental): the eyes' full-size scene passes shaded coarser away from each eye's axis (VK_KHR_fragment_shading_rate's attachment, inside the game's own passes - no runtime extension needed); High: 12% at 1x1, 23% 2x2, 64% 4x4. RTX 3090: GPU busy 85.5% -> 76.5% at 2160-line eyes, 13.7 -> 16.0 fps GPU-bound at 3600 (test_vr_foveated.py: the edge in 4x4 blocks, the middle untouched, Multiview and Stereo) | BVR | ✅ | ✅ | ⬜ | On a GPU-bound headset (standalone, Steam Frame) or high eye resolution: try Medium; the edges should look softer, not the middle; compare the fps. The first minutes may stutter (shaders prepared again) |
+| O08 | Spectator view for recording (Options > VR > Spectator view): the monitor shows one eye without the HUD, its middle 16:9 across the window, black above and below (test_vr_spectator.py: the frames and the boxes; the picture itself not captured in play) | BVR | ✅ | 🟡 | ⬜ | Turn it on, look at the monitor while playing: the world without the HUD, 16:9; does the headset still run smoothly? |
 | O09 | Boot straight into the game | BVR | ➖ | ➖ | ⬜ | Not needed: the VR launcher starts the game directly |
 | O10 | A window the system keeps at another size (Steam Frame standalone, gamescope): the eyes at their own resolution, the eyes fused | Mod | ✅ | ✅ | ⬜ | Steam Frame: Options > VR > Eye resolution changes the sharpness; no eyestrain |
 | O11 | No freezes from the monitor window: in play it is not updated (SAVAGEWIND_VR_MIRROR=1: shown) | Mod | ✅ | ✅ | ⬜ | Play with the game window on the monitor, move it: the headset never freezes (before: up to 2 s) |
 | O12 | Lighter barriers between render passes in VR (SAVAGEWIND_VK_BARRIER_FRAG=0: as before) | Mod | ✅ | ✅ | ⬜ | Compare the fps with and without; the picture the same (terrain, grass, water, effects) |
-| O13 | The sun's shadows drawn once a stereo pair: off by default, the right eye's shadows came out wrong (SAVAGEWIND_VR_SHADOWS_ONCE=1: on) | Mod | ✅ | ⬜ | ⬜ | Stand still near shadows (trees, rocks): the same shadows in both eyes |
+| O13 | (Stereo only; Multiview, the default since 2026-12-12, draws them once a pair already) The sun's shadows drawn once a stereo pair: off by default, the right eye's shadows came out wrong (SAVAGEWIND_VR_SHADOWS_ONCE=1: on) | Mod | ✅ | ⬜ | ⬜ | Stand still near shadows (trees, rocks): the same shadows in both eyes |
 | O14 | The HUD layer made once a stereo pair | Mod | ✅ | ✅ | ⬜ | The HUD (hearts, minimap, stamina) shows and updates as before |
 | O15 | Linux 6.7+: the game geometry in video memory (SAVAGEWIND_NO_WRITE_WATCH=1: as before; Windows already had it) | Mod | ✅ | ✅ | ⬜ | Linux: the log says "write watch: userfaultfd" and "heap copy in video memory: on" |
 | O16 | The game's HUD drawn only in the right eye's frame, which makes the HUD layer (SAVAGEWIND_VR_HUD_ONCE=0: in both) | Mod | ✅ | ✅ | ⬜ | The HUD (hearts, minimap, stamina, prompts) shows and updates as before; compare the fps with and without |
-| O17 | Synchronous stereo, in progress (SAVAGEWIND_VR_SYNC=1, off by default): one game frame a pair, its lists translated again for the right eye with its camera - both eyes the same moment, the game simulated once a pair. The geometry and the light are right, eye-independent passes drawn once, the sun shadows right in both eyes; one far tree black and now and then a darker right eye (docs/vr/SYNC_STEREO.md) | Mod | 🟡 | ⬜ | ⬜ | Not for play yet |
-| O18 | Multiview (Options > VR > Rendering: Multiview; experimental, not the default): both eyes drawn in one pass from one game frame, the HUD apart, TAA per eye, smooth turning - 147.5 headset fps against 98.5 in stereo with TAA (fake_xr, RTX 3090, Ryzen 9 9950X3D, 5 interleaved runs). Not yet in it: object motion vectors for TAA, Video's Upscaler (Automatic picks Stereo when it is on; Sharpening and Colour per eye since 2026-11-26), a few 64x64 reflection passes left-eye only. 2026-11-25 (after that report): the HUD in its 16:9 layout as in Stereo, the right eye's outer edge complete (both eyes the union field), the right eye no longer the left one's picture in a third of the frames (Quest 3 dumps), eye-match at Kakariko 0.00-0.18% differing | Mod | 🟡 | ✅ | ❌ in a headset (2026-11-25) smoke, part of the ground and an enemy marker showed in one eye only; item windows looked stretched up and down (fake_xr: the HUD layer is stretched in multiview only); things lower than they should be (missing terrain: fixed after); snow in a different place in each eye | Play a while in the default mode: the hands and the world at the right depth in both eyes, no eye darker or doubled, turning with the stick smooth; compare the fps with Stereo |
-| O19 | Options > VR > Rendering (also in Savage Wind Configuration, the launcher): Automatic (recommended: Stereo for now), Stereo (most compatible), Multiview (faster, experimental), Mono; applies after a restart (SAVAGEWIND_VR_RENDER=auto|stereo|multiview|mono) | Mod | ✅ | ✅ | ⬜ | Pick each, restart: the log says "[vr] rendering: ..." and the picture and fps change; Automatic says stereo |
+| O17 | (Not needed: Multiview, the default since 2026-12-12, is one game frame a pair) Synchronous stereo, in progress (SAVAGEWIND_VR_SYNC=1, off by default): one game frame a pair, its lists translated again for the right eye with its camera - both eyes the same moment, the game simulated once a pair. The geometry and the light are right, eye-independent passes drawn once, the sun shadows right in both eyes; one far tree black and now and then a darker right eye (docs/vr/SYNC_STEREO.md) | Mod | 🟡 | ⬜ | ⬜ | Not for play yet |
+| O18 | Multiview (Options > VR > Rendering; the default - Automatic - since 2026-12-12): both eyes drawn in one pass from one game frame, the HUD apart, TAA per eye, smooth turning - 147.5 headset fps against 98.5 in stereo with TAA (fake_xr, RTX 3090, Ryzen 9 9950X3D, 5 interleaved runs). Not yet in it: object motion vectors for TAA, Video's Upscaler (Automatic picks Stereo when it is on; Sharpening and Colour per eye since 2026-11-26), a few 64x64 reflection passes left-eye only. 2026-11-25 (after that report): the HUD in its 16:9 layout as in Stereo, the right eye's outer edge complete (both eyes the union field), the right eye no longer the left one's picture in a third of the frames (Quest 3 dumps), eye-match at Kakariko 0.00-0.18% differing. 2026-12-12: with the eyes apart each eye draws from its own place (test_vr_eye_shift.py: the right eye at A against the left moved there, nothing beyond what moved in the time; Stereo alike), the eyes' depth per eye; 196.5 headset fps against 122.5 in Stereo (165.9 before its constant-buffer copies were cut) | Mod | ✅ | ✅ | ❌ in a headset (2026-11-25) smoke, part of the ground and an enemy marker showed in one eye only; item windows looked stretched up and down (fake_xr: the HUD layer is stretched in multiview only); things lower than they should be (missing terrain: fixed after); snow in a different place in each eye | Play a while in the default mode: the hands and the world at the right depth in both eyes, no eye darker or doubled, turning with the stick smooth; compare the fps with Stereo |
+| O19 | Options > VR > Rendering (also in Savage Wind Configuration, the launcher): Automatic (recommended: Multiview when the driver has it and Video's Upscaler is off, else Stereo; since 2026-12-12), Stereo (most compatible), Multiview (faster), Mono; applies after a restart (SAVAGEWIND_VR_RENDER=auto, stereo, multiview or mono) | Mod | ✅ | ✅ | ⬜ | Pick each, restart: the log says "[vr] rendering: ..." and the picture and fps change; Automatic says multiview (automatic) |
 | O20 | Mono: one centred picture shown to both eyes, no stereoscopic depth (for people who see with one eye, or for speed): only when chosen, never automatic. Both eyes the same bytes, the views from the head's centre, one game update a frame (test_vr_mono.py); 178.6 headset fps (fake_xr) | Mod | ✅ | ✅ | ⬜ | Options > VR > Rendering: Mono, restart: comfortable, menus and HUD single and readable; the 3D depth is gone (as it should) |
 | O21 | Multiview asked for (or Automatic) on a driver without it: Stereo, not the synchronous stereo prototype (SAVAGEWIND_VK_NO_MULTIVIEW=1 tries it) | Mod | ✅ | ✅ | ⬜ | Only on a GPU without multiview: the log says the driver has none and plays in Stereo |
 | O22 | Options > VR > Experimental features (off by default; SAVAGEWIND_VR_EXPERIMENTAL=1): experimental paths run only with it on - today Rendering: Multiview; off, a chosen Multiview runs Stereo and the row says it needs it | Mod | ✅ | ✅ | ⬜ | Rendering: Multiview with it off: the row says "(needs Experimental features)", the game plays in Stereo; turn it on, restart: Multiview |
 | O23 | The game window on the monitor hidden while the headset session runs (Options > VR > Hide the window on the monitor, on; shown again when the session ends; SAVAGEWIND_VR_HIDE_WINDOW=0 keeps it) | Mod | ✅ | ✅ | ⬜ | Play in the headset: no game window on the desktop; Savage Wind Configuration stays open beside it; disconnect the headset: the window comes back |
 | O24 | Performance in VR (Options > VR > Performance, on by default): Draw distance Potato and SMAA in place of TAA in the headset only, Video's choices kept for flat play; +25% headset fps in Stereo, +24% in Multiview, +31% in Mono (fake_xr, RTX 3090; SAVAGEWIND_VR_PERFORMANCE=0 turns it off) | Mod | ✅ | ✅ | ⬜ | Play a while with it on and off (restart not needed): compare the fps and how far off trees and buildings show; the log says `[vr] performance: on` |
+| O25 | BOTW VR's own version (alpha-YYYY.MM.DD.N) on the start screen and in the release files | Mod | ✅ | ✅ | ⬜ | The start screen says "Version alpha ..."; quote it in reports |
+| O26 | Linux x86_64 AppImage: starts on software Vulkan (lavapipe) with no driver and says so; AppImageUpdate (.zsync) downloads only what changed | Mod | ✅ | ✅ | ⬜ | Run the AppImage in a machine with no Vulkan driver: the start screen with a notice; AppImageUpdate on an older AppImage |
 
 ## S. Savage Wind (the PC recomp) in VR
 
 | ID | Feature | Origin | Implemented | AI validated | Human validated | How to test |
 |---|---|---|---|---|---|---|
 | S01 | The whole game and both DLC (1.9.0) | SW | ✅ | ⬜ | ⬜ | Use something of the DLC (Majora's Mask, the Trial of the Sword) |
-| S02 | Graphics presets (Potato to Savage) | SW | ✅ | ⬜ | ⬜ | Video > Preset: the picture changes in the headset |
+| S02 | Graphics presets (Potato to Savage; test_vr_video.py) | SW | ✅ | ✅ | ⬜ | Video > Preset: the picture changes in the headset |
 | S03 | Draw distance, shadows, quality | SW | ✅ | ✅ | ⬜ | Video > Advanced: it shows in the headset |
-| S04 | DLSS / FSR 3 / FSR 4 / XeSS | SW | ✅ | ⬜ | ⬜ | Video > Upscaler: does it look right in both eyes? (off recommended) |
-| S05 | FSR 3 frame generation | SW | ✅ | ⬜ | ⬜ | Probably no use in VR |
+| S04 | DLSS / FSR 3 / FSR 4 / XeSS (test_vr_video.py: FSR 3 draws the scene at 2/3 in both eyes, ~230 world frames a second, no eye blended into the other - a shift explains 45% of their difference, SMAA 49%; DLSS and XeSS not offered on the test machine) | SW | ✅ | 🟡 | ⬜ | Video > Upscaler: does it look right in both eyes? (off recommended) |
+| S05 | FSR 3 / DLSS frame generation: off in the headset (measured 2026-12-11: each generated frame sent the headset the last real frame's pictures again, never an interpolated one; the runtime reprojects itself). SAVAGEWIND_VR_FG=1: on, for tests | SW | ➖ | ✅ | ➖ | Not for VR |
 | S06 | HDR | SW | ➖ | ➖ | ➖ | In VR the window stays SDR |
-| S07 | Colour grading, colour vision filters | SW | ✅ | ⬜ | ⬜ | Options > Colour: applied in the headset? |
+| S07 | Colour grading and colour vision in the headset (Colour vision did not reach the eyes until 2026-12-10; test_vr_colour.py) | SW | ✅ | ✅ | ⬜ | Video > Colour > Saturation, Accessibility > Colour vision: both change the picture in both eyes and the HUD |
 | S08 | Keyboard and mouse | SW | ➖ | ➖ | ➖ | Not for VR |
-| S09 | Gyro, Steam Input | SW | ➖ | ➖ | ➖ | Not for VR |
-| S10 | Save profiles, backups, Wii U / Cemu import | SW | ✅ | ⬜ | ⬜ | Load an imported save |
-| S11 | Photo mode | SW | ✅ | ⬜ | ⬜ | Does it work in VR? |
-| S12 | Cheats, assists and the teleport | SW | ✅ | 🟡 | ⬜ | Teleport: the view arrives right |
+| S09 | Gyro, Steam Input (in VR a controller's gyroscope never aims, only a shrine apparatus takes it: test_vr_gyro_aim.py) | SW | ➖ | ➖ | ➖ | Not for VR |
+| S10 | Save profiles, backups, Wii U / Cemu import (test_vr_import.py: the test save to the Wii U's format and back, played in the headset, its flags the original's; profiles and backups not checked in VR) | SW | ✅ | 🟡 | ⬜ | Load an imported save |
+| S11 | Photo mode (the free camera) in the headset: the head on the free camera as on the game's in third person, both eyes, Link seen whole (until 2026-12-12 its view went to the eyes with no head tracking); test_vr_photo.py | SW | ✅ | ✅ | ⬜ | Turn the free camera on in play: the view moves with your head, in 3D |
+| S12 | Cheats, assists and the teleport (test_vr_teleport.py) | SW | ✅ | ✅ | ⬜ | Teleport: the view arrives right |
 | S13 | amiibo | SW | ✅ | ⬜ | ⬜ | Use the amiibo rune |
 | S14 | Quick inventory drop and sort | SW | ✅ | ✅ | ⬜ | The drop gesture uses it |
 | S15 | 30 to 360 fps | SW | ➖ | ➖ | ➖ | In VR the headset sets the frame rate (twice its Hz) |
 | S16 | Discord Rich Presence | SW | ✅ | ⬜ | ⬜ | Optional |
+| S17 | Ray tracing: off in the headset (measured 2026-12-11: the eyes match, but 40 headset fps against 123 in Stereo). SAVAGEWIND_RT=1: on, for tests | SW | ➖ | ✅ | ➖ | Not for VR yet: its rows say why |
+| S18 | SWMM+ (the mod manager): Configuration hands it the BOTW VR executable, and its Launch goes straight into the game in VR (test_vr_swmm.py); a mod's code patches keep VR's hooks in the functions they change (test_vr_mod_code.py) | SW | ✅ | ✅ | ⬜ | Mods > Open SWMM+, deploy a mod, Launch: the game in the headset with it |
 
 ## Where this mod goes beyond BetterVR
 

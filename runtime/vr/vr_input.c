@@ -160,7 +160,7 @@ static struct {
     float snap_deg;
     // motion combat
     bool motion;           // SAVAGEWIND_VR_MOTION (on)
-    bool swing_attack;     // SAVAGEWIND_VR_SWING_ATTACK (on): a swing also presses the game's attack (Y)
+    bool swing_attack;     // SAVAGEWIND_VR_SWING_ATTACK=1 (off by default): a swing also presses the game's attack (Y)
     int easy;              // the swing profile in use (vr_melee: 1 BetterVR's easy one; -1 none yet)
     bool shield_gesture;   // SAVAGEWIND_VR_SHIELD (on)
     XrSpace hand[2];       // the grips' poses, left and right
@@ -176,6 +176,7 @@ static struct {
     float lin_peak;        // the hand's fastest speed (m/s) since its motion locked as a slash or a stab
     bool swing_ok;         // the attack going passed the gates below (vr_swing: the weapon's sensor follows it)
     uint32_t swings_ignored;
+    uint32_t swing_attacks;   // swings that pressed the game's attack (Swings play Link's attack on)
     // BetterVR's scheme and gestures (vr_gestures.h)
     bool bettervr;         // SAVAGEWIND_VR_CONTROLS: quest (the default) or bettervr (gestures), or classic (vr_input_map.h)
     bool quest;            // ... the Quest layout (vr_gestures.h)
@@ -279,7 +280,8 @@ void vr_input_setup(XrSession session) {
 // the options (vr_options.c: the Options screen's VR page or SAVAGEWIND_VR_*), each frame: a change applies at once
 static void apply_options(void) {
     in.motion = vr_opt_on(VR_OPT_MOTION) && in.hand[1] != XR_NULL_HANDLE;
-    in.swing_attack = vr_opt_on(VR_OPT_SWING_ATTACK);
+    in.swing_attack = vr_opt(VR_OPT_SWING_ATTACK) == 1;   // (off by default: the game's attack animation moved
+    // Link's body and shoulders while the arms followed the controllers - "as if Link had four arms", 2026-11-27)
     in.shield_gesture = in.motion && vr_opt_on(VR_OPT_SHIELD) && in.hand[0] != XR_NULL_HANDLE;
     int easy = vr_opt(VR_OPT_SWING) == 1;
     if (easy != in.easy) vr_melee_init(&in.melee, easy), in.easy = easy;
@@ -461,7 +463,7 @@ static void motion(double now) {
                     in.swings_ignored++;
                 } else {   // (the game's attack, held long enough to be seen, and the weapon's sensor)
                     in.swing_ok = true;
-                    if (in.swing_attack) in.attack_until = now + 0.12;
+                    if (in.swing_attack) in.attack_until = now + 0.12, in.swing_attacks++;
                     pulse(in.left_handed ? 0 : 1, 0.5f + 0.5f * (in.melee.power > 1 ? 1 : in.melee.power), 0.06);
                 }
             }
@@ -500,7 +502,17 @@ static void throw_by_hand(double now) {
     static int on = -1;
     if (on < 0) on = !(getenv("SAVAGEWIND_VR_HAND_THROW") && *getenv("SAVAGEWIND_VR_HAND_THROW") == '0');
     if (!on || sp < 0.8f) {
-        LOG("[vr] throw: the game's (hand %.2f m/s)\n", sp);
+        int n = 0;
+        double newest = 0;
+        float any = 0;
+        for (int k = 0; k < VR_THROW_SAMPLES; k++)
+            if (in.vel_t[k] > 0) {
+                n++;
+                if (in.vel_t[k] > newest) newest = in.vel_t[k];
+                if (vr_v3_len(in.vel[k]) > any) any = vr_v3_len(in.vel[k]);
+            }
+        LOG("[vr] throw: the game's (hand %.2f m/s; %d samples, the newest %.3f s old, the fastest of them %.2f m/s)\n", sp,
+            n, n ? now - newest : -1.0, any);
         return;
     }
     float t = (sp - 4.0f) / 4.0f;
@@ -570,6 +582,14 @@ int vr_slot_guide(float (*p)[3], bool *on, float head[3], int max) {
     pthread_mutex_unlock(&guide_lock);
     return n;
 }
+// (the `vr` command's slot_guide_mask) the body slots shown now, a bit each (1 << VR_SLOT_...)
+uint32_t vr_slot_guide_mask(void) {
+    uint32_t m = 0;
+    pthread_mutex_lock(&guide_lock);
+    for (int i = 0; i < guide.n; i++) m |= 1u << guide.slot[i];
+    pthread_mutex_unlock(&guide_lock);
+    return m;
+}
 
 static uint64_t gestures(const vr_pad_in *p, double now) {
     vr_gesture_in g = {0};
@@ -594,7 +614,9 @@ static uint64_t gestures(const vr_pad_in *p, double now) {
     {   // what Link is doing (vr_skel.c vr_player_flags): climbing a wall or gliding, on a horse
         extern bool vr_player_flags(uint32_t *f);
         uint32_t mf;
-        if (vr_player_flags(&mf)) g.climbing = (mf & ((1u << 7) | (1u << 15))) != 0, g.riding = (mf & (1u << 20)) != 0;
+        if (vr_player_flags(&mf))
+            g.climbing = (mf & ((1u << 7) | (1u << 15))) != 0, g.riding = (mf & (1u << 20)) != 0,
+            g.seal = (mf & (1u << 17)) != 0;   // (a sand seal: BetterVR's IS_RIDING_SAND_SEAL, not seen in a test yet)
     }
     XrTime t = vr_next_display_time();
     XrSpace local = vr_xr_local(), view = vr_xr_view();
@@ -706,6 +728,9 @@ static uint64_t gestures(const vr_pad_in *p, double now) {
         if (mode != 1 && g.head.y != 0) {
             for (int sl = VR_SLOT_RSHOULDER; sl <= VR_SLOT_MOUTH; sl++) {
                 if (sl == VR_SLOT_RWAIST && !g.drop_enabled) continue;
+                // (not the mouth: its light-blue disc came up whenever the hands were near the face - "saques el
+                // círculo celeste que aparece al poner las manos cerca de la boca", 2026-11-29; the whistle stays)
+                if (sl == VR_SLOT_MOUTH) continue;
                 float near = 9;
                 for (int h = 0; h < 2; h++) {
                     vr_g3 d = vr_g3sub(g.hand[h], c[sl]);
@@ -878,8 +903,9 @@ void vr_input_apply(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t 
     int32_t pull = in.raw_ry;
     pthread_mutex_unlock(&in.lock);
     // Magnesis holding something: moved by the main hand, the right stick's up-down nearer / further (vr_magnesis.c)
-    extern bool vr_magnesis_drive(int hand, float pull);
-    if (lx) in.magnesis = vr_magnesis_drive(in.left_handed ? 0 : 1, (float)pull / 32767.0f);
+    extern bool vr_magnesis_drive(int hand, float pull, bool grip);
+    int mh = in.left_handed ? 0 : 1;
+    if (lx) in.magnesis = vr_magnesis_drive(mh, (float)pull / 32767.0f, in.grip_now[mh]);
     if (in.magnesis) o.buttons &= ~(1ull << VRB_UP | 1ull << VRB_DOWN);
     *b |= o.buttons;
     if (!lx) return;
@@ -893,11 +919,16 @@ void vr_input_apply(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t 
     bool ladder = false;
     if (o.lx || o.ly) {
         extern bool vr_player_flags(uint32_t *f), vr_skel_facing(float *yaw), vr_view_heading(float *yaw);
-        static int test = -1;
+        // Off by default since 2026-12-12: on a real ladder (the Gerudo Highlands', tools/vr/test_vr_ladder_real.py)
+        // the game climbs with forward whichever way the head looks (0, 90, -90, 180 degrees: 3.5 m in 2 s each) - it
+        // reads the stick against Link there, not the view - and this turn made forward a sideways push with the head
+        // 90 degrees aside: no climbing at all. SAVAGEWIND_VR_LADDER=1: on, as BetterVR's hook (made for Cemu's camera)
+        static int test = -1, off = -1;
         if (test < 0) test = getenv("SAVAGEWIND_VR_LADDER_TEST") && *getenv("SAVAGEWIND_VR_LADDER_TEST") == '1';
+        if (off < 0) off = !(getenv("SAVAGEWIND_VR_LADDER") && *getenv("SAVAGEWIND_VR_LADDER") == '1');
         uint32_t mf;
         float face, view;
-        bool on = test || (vr_player_flags(&mf) && (mf & ((1u << 4) | (1u << 7) | (1u << 10))) == (1u << 4));
+        bool on = !off && (test || (vr_player_flags(&mf) && (mf & ((1u << 4) | (1u << 7) | (1u << 10))) == (1u << 4)));
         if (on && vr_skel_facing(&face) && vr_view_heading(&view)) {
             float a = remainderf(face - view, 2 * 3.14159265f), cs = cosf(a), sn = sinf(a), x = (float)o.lx, y = (float)o.ly;
             o.lx = (int32_t)(x * cs - y * sn), o.ly = (int32_t)(x * sn + y * cs);
@@ -974,6 +1005,7 @@ bool vr_turn_stick_recent(void) {
 
 // for `vr`: the controllers' state as the game last got it
 uint32_t vr_swings_ignored(void) { return in.swings_ignored; }
+uint32_t vr_swing_attacks(void) { return in.swing_attacks; }
 uint32_t vr_no_shake(void) { return in.no_shake; }
 
 void vr_motion_state(uint32_t *attacks, uint32_t *slashes, uint32_t *stabs, float *power, bool *shield, bool *on) {
@@ -1082,15 +1114,15 @@ static bool sim_hand(int hand, vr_pose *out) {
 }
 
 bool vr_hand_pose(int hand, vr_pose *out) {
-    if (in.ready && sim_hand(hand, out)) return true;
+    extern bool vr_pair_hand(int hand, vr_pose *io, bool located);   // (vr_camera.c: Stereo, once a pair)
+    if (in.ready && sim_hand(hand, out)) return vr_pair_hand(hand, out, true);
     if (!in.ready || !in.hand[hand]) return false;
     XrTime t = vr_next_display_time();
     XrSpaceLocation l = {XR_TYPE_SPACE_LOCATION};
-    if (!t || XR_FAILED(xrLocateSpace(in.hand[hand], vr_xr_local(), t, &l)) ||
-        !(l.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) || !(l.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
-        return false;
-    *out = pose_of(l.pose);
-    return true;
+    bool ok = t && XR_SUCCEEDED(xrLocateSpace(in.hand[hand], vr_xr_local(), t, &l)) &&
+              (l.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (l.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
+    if (ok) *out = pose_of(l.pose);
+    return vr_pair_hand(hand, out, ok);
 }
 
 

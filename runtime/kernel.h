@@ -41,8 +41,12 @@ struct KThread {
     KThread *anext;        // every thread of this boot (g_klock)
     // core scheduling (runtime/kernel.c "cores"): the core it runs on, the one it holds (-1: none) and its turn
     int core_held;
+    int core_waiting;  // the core it waits for in core_acquire (-1: none), for the thread dump
     uint64_t core_ticket;
     bool off_cores;  // runs beside the cores, never holding one (kernel_thread_off_cores)
+    KCond core_cv;     // waiting for its core (Core.m held): the release that makes it next signals this
+    bool core_cv_own;  // ... and it sleeps on core_cv now, not on the core's shared cv
+    void *dcache;    // dispatch.c: this thread's table of call targets (cpuopts bit 1024), allocated at its first miss
 };
 
 typedef struct KSharedMem {
@@ -69,6 +73,17 @@ uint32_t kernel_new_handle(KObject *o);
 void kernel_signal(KObject *o);  // caller holds g_klock
 // (debug) an HLE write of [addr, addr+len) into guest memory: reported when it overlaps SAVAGEWIND_WATCH
 void kernel_watch_write(const char *what, uint64_t addr, uint64_t len);
+// (opt tex_track, runtime/nvn/vulkan/textrack.c: Linux) The renderer keeps some guest pages read-only to see writes to
+// textures. The CPU's writes there trap and go through; the OS's own (a file read into guest memory) would fail with
+// EFAULT instead, so they go between these two: the read-only pages of [addr, addr + len) are made writable first,
+// and none is made read-only until the write is done. Elsewhere nothing (and nothing waits while none is protected).
+void guest_os_write_begin(uint64_t addr, uint64_t len);
+void guest_os_write_end(void);
+// The read-only pages of [addr, addr + len) writable again (their textures are hashed whole at their next check).
+void guest_unprotect_range(uint64_t addr, uint64_t len);
+extern void (*g_guest_unprotect)(uint64_t addr, uint64_t len);  // (textrack.c sets it once it protects pages)
+bool guest_protect_trylock(void);  // (textrack.c, around making pages read-only) false: an OS write is in progress
+void guest_protect_unlock(void);
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 void kernel_thread_off_cores(void);  // the current thread stops taking part in core scheduling (runtime/kernel.c)
@@ -86,3 +101,9 @@ typedef struct { volatile int v; char pad[60]; } __attribute__((aligned(64))) Co
 extern CoreBestWait g_core_best_wait[4];
 void kernel_preempt(KThread *t);
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+void kernel_memory_setup(int mb);  // game_memory_mb (0: the game's own 3120 MB); once, at start, before the renderer
+uint64_t rt_game_heap_size(void);  // the heap the game asks for (tools/patches.py _game_heap_size)
+uint64_t rt_game_heap_grow(uint64_t size);  // a resource heap's size with game_memory_mb (tools/patches.py _game_heap_grow)
+uint64_t rt_game_texture_pool(uint64_t size);  // the models' texture pool with game_memory_mb (the same)
+uint64_t rt_game_resource_heap(uint32_t size, int which);  // ForResourceS (0) / L (1) / StarterPackMgr (2, 3 at the title), the same
+uint64_t rt_game_shrine_room(uint64_t size);  // the buffer shrine packs load into (tools/patches.py _game_shrine_buffer)

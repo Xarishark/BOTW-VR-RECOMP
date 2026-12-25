@@ -11,9 +11,13 @@ struct ImFontAtlas;
 struct ImFontConfig;
 
 const char *tr(const char *en);
+// The game's own text language (Language > Text, never a forced menu language) as a menu language code, and `en` in
+// it: for text the game itself shows (BOTW VR's loading tips, runtime/ui/vr_tips.mm)
+const char *game_text_lang(void);
+const char *tr_game(const char *en);
 // UTF-8 upper case (ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic; other scripts as they are)
 std::string tr_upper(const char *s);
-// The menu language ("en", "es", "fr", "de", "it", "nl", "ru", "pt", "ja", "ko", "zh-Hans", "zh-Hant", "th", "he")
+// The menu language ("en", "es", "fr", "de", "it", "nl", "ru", "pt", "ja", "ko", "zh-Hans", "zh-Hant", "th", "he", "tr")
 // and a number that changes with it: a UI context whose fonts were made for another number makes them again
 // (ui_fonts_*).
 const char *ui_lang(void);

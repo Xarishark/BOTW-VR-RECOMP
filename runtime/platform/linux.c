@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../app_name.h"
 #include "../gamelib.h"
 #include "../platform.h"
 
@@ -192,6 +193,15 @@ static int core_first(int cpu, const cpu_set_t *all) {
     return first;
 }
 
+int plat_core_count(void) {
+    cpu_set_t all;
+    if (sched_getaffinity(0, sizeof all, &all)) return 0;
+    int cores = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &all) && core_first(c, &all) == c) cores++;
+    return cores;
+}
+
 // One logical processor per physical core, as on Windows (runtime/platform/windows.c): the first of each core's
 // SMT siblings within the process's affinity, set on every thread the process has so far (later ones inherit it).
 void plat_cpu_placement(void) {
@@ -222,6 +232,7 @@ void plat_thread_realtime(uint64_t period_ns) {
 }
 
 void plat_thread_elevate(void) {}
+void plat_thread_background(void) { setpriority(PRIO_PROCESS, (id_t)gettid(), 5); }
 
 // ---- process
 // stdout / stderr go to savagewind.log in the data folder (runtime/paths.h; rt_paths_init runs later, so the same rule
@@ -309,7 +320,26 @@ static void require_cpu(void) {
     exit(1);
 }
 
+// malloc's memory on 2 MB pages. glibc grows the heap of each thread's arena a page at a time, so the kernel never gets
+// to back it with a huge page, even where transparent huge pages are on for everything (SteamOS): on a Steam Deck
+// some 500 MB of the runtime's own memory (the translation thread's caches, the Vulkan driver's command buffers) sat on
+// 4 KB pages, with 60,000 data-TLB misses a frame on the render thread. With glibc.malloc.hugetlb=1 the heaps grow
+// 2 MB at a time. Measured there at Hyrule Castle, native resolution, two starts each way: the render thread 37.4 ->
+// 35.4 million cycles a frame (-5.3%), the recorder thread 16.2 -> 15.8 (-2.6%), 73.8 -> 75.6 frames a second; 1,370
+// of the process's 1,500 MB are then on huge pages (365 of 1,350 before), 150 MB more resident.
+// glibc reads the tunable when the process starts, so this sets it and starts the program again in place, once (the
+// second start finds it set). SAVAGEWIND_MALLOC_HUGE=0: not.
+static void malloc_huge(void) {
+    const char *off = getenv("SAVAGEWIND_MALLOC_HUGE"), *t = getenv("GLIBC_TUNABLES");
+    if ((off && !strcmp(off, "0")) || (t && strstr(t, "glibc.malloc.hugetlb"))) return;
+    char buf[1024];
+    if (snprintf(buf, sizeof buf, "%s%sglibc.malloc.hugetlb=1", t ? t : "", t && *t ? ":" : "") >= (int)sizeof buf) return;
+    if (setenv("GLIBC_TUNABLES", buf, 1) != 0) return;
+    plat_exec(NULL);  // (returns only when it failed: on with the memory as it was)
+}
+
 void plat_init(void) {
+    malloc_huge();
     log_to_file();
     require_cpu();
 }
@@ -376,8 +406,8 @@ void plat_fatal_notice(void) {
     // (the GPU out of memory, vk.h VK_CHECK: the reason a player can act on, #117; no usable GPU, device.c
     // pick_device: its line names each GPU found and what its driver lacks)
     bool oom = false;
-    static char gpu[700];
-    gpu[0] = 0;
+    static char gpu[700], damaged[700];
+    gpu[0] = damaged[0] = 0;
     FILE *f = log_path && *log_path ? fopen(log_path, "rb") : NULL;
     if (f) {
         static char tail[8192];
@@ -394,13 +424,32 @@ void plat_fatal_notice(void) {
             size_t n = strcspn(last, "\n");
             snprintf(fatal, sizeof fatal, "\n\n%.*s", (int)(n < sizeof fatal - 4 ? n : sizeof fatal - 4), last);
         }
-        const char *g = strstr(tail, "FATAL: no usable GPU.");
+        const char *bad = strstr(tail, "FATAL: your game files have a damaged copy");  // (fs_damaged_note, a bad dump)
+        const char *checked = strstr(tail, "FATAL: A game file is damaged:");
+        if (checked) bad = checked;
+        if (bad) {
+            bad += 7;
+            size_t n = strcspn(bad, "\n");
+            snprintf(damaged, sizeof damaged, "\n\nIt stopped because %.*s", (int)(n < 600 ? n : 600), bad);
+            fatal[0] = 0;  // (the same line, said once)
+        }
+        const char *g = bad ? NULL : strstr(tail, "FATAL: no usable GPU.");
         if (g) {
             size_t n = strcspn(g, "\n");
             snprintf(gpu, sizeof gpu, "\n\n%.*s", (int)(n < 600 ? n : 600), g);
         }
     }
-    snprintf(text, sizeof text, "Savage Wind stopped because of an error.%s%s%s%s%s%s", fatal, gpu,
+    // (no Vulkan driver at all - the window can't be made: SDL_CreateWindow's "doesn't implement the VK_KHR_surface
+    // extension", or the loader finding no driver - the start screen is drawn with Vulkan too, so this is what to say)
+    bool no_vulkan = !gpu[0] && (strstr(fatal, "VK_KHR_surface") || strstr(fatal, "VK_ERROR_INCOMPATIBLE_DRIVER") ||
+                                 strstr(fatal, "Vulkan support is either not configured") || strstr(fatal, "vkCreateInstance"));
+    snprintf(text, sizeof text, APP_NAME " stopped because of an error.%s%s%s%s%s%s%s%s", damaged, fatal, gpu,
+             // (in short lines: SDL's X11 box doesn't wrap, and a long one ran off a small screen's edges)
+             no_vulkan ? "\n\nNo Vulkan graphics driver was found. " APP_NAME " needs one, even for\n"
+                         "its start screen: install your distribution's Mesa Vulkan drivers\n"
+                         "(mesa-vulkan-drivers, vulkan-radeon, vulkan-intel...) or your graphics\n"
+                         "card's own driver."
+                       : "",
              gpu[0] ? "\n\nSavage Wind needs a graphics driver with Vulkan 1.3, or with Vulkan 1.2 and these extensions: VK_KHR_dynamic_rendering, VK_KHR_synchronization2, VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2. Update Mesa or the "
                       "driver for the graphics card named above. If its newest driver still lacks them, that card cannot "
                       "run Savage Wind."
@@ -412,7 +461,41 @@ void plat_fatal_notice(void) {
              log_path && *log_path ? "\n\nDetails: " :
                                      "\n\nNo log file was available. If you started the app from a terminal, attach its output.",
              log_path && *log_path ? log_path : "");
-    if (SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Savage Wind", text, NULL)) {
+    // SDL's X11 dialog switches to the environment's locale and names its window in that locale's encoding: in a UTF-8
+    // one WM_NAME is "UTF-8" text, which older tools can't read (the AppImage catalog's test, xdotool 2016, then counted
+    // no window on screen at all, and refused the AppImage). Plain ASCII text needs nothing else: shown in the C locale
+    // its window is named in plain STRING. (Other text keeps the player's locale: a human reads that box fine.)
+    bool ascii = true;
+    for (const unsigned char *c = (const unsigned char *)text; *c; c++)
+        if (*c >= 0x80) { ascii = false; break; }
+    char *saved_lc_all = NULL;
+    if (ascii) {
+        const char *lc = getenv("LC_ALL");
+        saved_lc_all = lc ? strdup(lc) : NULL;
+        setenv("LC_ALL", "C", 1);
+    }
+    // With no window of ours yet (the start screen's failed: no Vulkan driver), a plain one - no Vulkan, no GPU: a
+    // window surface - under the box. SDL's X11 box sets no WM_CLASS, and the AppImage catalog's test counts only
+    // windows that xwininfo -tree lists with a class: the box alone was "not a single window on screen" (28.1).
+    SDL_Window *parent = NULL;
+    int nwin = 0;
+    SDL_Window **wins = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetWindows(&nwin) : NULL;
+    SDL_free(wins);
+    if (SDL_WasInit(SDL_INIT_VIDEO) && nwin == 0) {
+        parent = SDL_CreateWindow(APP_NAME, 720, 320, 0);
+        SDL_Surface *s = parent ? SDL_GetWindowSurface(parent) : NULL;
+        if (s) {
+            SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 24, 26, 30));
+            SDL_UpdateWindowSurface(parent);
+        }
+    }
+    bool shown = SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, APP_NAME, text, parent);
+    if (parent) SDL_DestroyWindow(parent);
+    if (ascii) {
+        if (saved_lc_all) setenv("LC_ALL", saved_lc_all, 1), free(saved_lc_all);
+        else unsetenv("LC_ALL");
+    }
+    if (shown) {
         const char *launcher = getenv("SAVAGEWIND_LAUNCHER_LOG");
         FILE *marker = launcher && *launcher ? fopen(launcher, "ab") : NULL;
         if (marker) {
@@ -447,8 +530,6 @@ void plat_print_backtrace(void) {
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     ucontext_t *uc = ctx;
-    static volatile int depth;
-    if (sig == SIGABRT && depth++ > 0) { signal(SIGABRT, SIG_DFL); abort(); }  // (nested: just die)
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
 #if defined(__aarch64__)
     uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
@@ -457,10 +538,24 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP], sp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP], lr = 0;
     if (sig != SIGSEGV || (fa & ~0xFFFull) != (sp & ~0xFFFull)) lr = *(uint64_t *)(uintptr_t)sp;
 #endif
+    bool (*trap)(uint64_t) = __atomic_load_n(&plat_write_trap, __ATOMIC_ACQUIRE);  // (opt tex_track: texture pages)
+#if defined(__x86_64__)
+    bool write = (uc->uc_mcontext.gregs[REG_ERR] & 0x12) == 2;  // (page-fault error code: bit 1 write, 4 instruction fetch)
+#else
+    bool write = true;  // (not looked up here: the hook gives up on a fault that keeps coming back)
+#endif
+    if (trap && sig == SIGSEGV && si->si_code == SEGV_ACCERR && write && trap(fa)) return;
     if (rt_fault_watch(fa, pc)) return;
     char what[32];
     snprintf(what, sizeof what, "signal %d", sig);
     rt_fault_report(what, fa, pc, lr);
+}
+
+bool (*plat_write_trap)(uint64_t addr);
+
+bool plat_write_trap_ready(void) {
+    struct sigaction cur;
+    return sigaction(SIGSEGV, NULL, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == crash_handler;
 }
 
 void plat_crash_handler_install(void) {
@@ -510,6 +605,29 @@ PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_
     return rc ? 0 : (PlatProc)pid;
 }
 
+// Another program on its own (platform.h): its own session (it stays when this process and its group end), stdin and
+// output to /dev/null
+bool plat_start_program(const char *const argv[]) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+#ifdef POSIX_SPAWN_SETSID
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID);
+#else
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+#endif
+    pid_t pid;
+    int rc = posix_spawn(&pid, argv[0], &fa, &at, (char *const *)argv, environ);
+    posix_spawnattr_destroy(&at);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc == 0;
+}
+
 void plat_proc_kill(PlatProc p) {
     kill(-(pid_t)p, SIGKILL);
     waitpid((pid_t)p, NULL, 0);
@@ -539,7 +657,8 @@ bool plat_file_flush(const char *path) {
 
 // End the process at once, skipping the library teardown: as on Windows, the GPU driver's threads crashed in exit()
 // while the game's threads still submitted work.
-void plat_terminate(void) { _exit(0); }
+int plat_exit_status;
+void plat_terminate(void) { _exit(plat_exit_status); }
 
 bool plat_guest_sparse_heap_enabled(void) { return false; }
 

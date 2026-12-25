@@ -9,6 +9,7 @@ then how the recompilation works, and last why the project is the way it is.
 > **Issues about something covered here are closed right away**, with a comment saying why. If you tried what this page
 > says and the problem is still there on the latest release, say so and attach `savagewind.log`.
 
+**[Why no NSP or XCI?](#why-dont-you-support-nsp-or-xci-files)** ·
 **[Getting it running](#getting-it-running)** ·
 **[Crashes](#crashes)** ·
 **[Graphics](#graphics)** ·
@@ -26,6 +27,24 @@ then how the recompilation works, and last why the project is the way it is.
 ---
 
 ## Getting it running
+
+### Why don't you support NSP or XCI files?
+
+Because Savage Wind doesn't decrypt anything, and NSP and XCI files can only be used after decrypting them.
+
+- **What they are.** An NSP is a Switch installation package and an XCI is a cartridge image. Both are encrypted, and
+  reading them takes keys that only the console has. Making them work means getting past the console's protection,
+  which is the thing this project won't do.
+- **The law.** Many countries restrict getting past that protection, separately from whether you own the game. See
+  [How do I get the game files?](#how-do-i-get-the-game-files) for the full reasons.
+- **It would put the project at risk.** Supporting NSP or XCI means shipping decryption code, or instructions and links
+  to tools for it. That is what gets projects like this taken down, and then nobody has it.
+- **The repository stays clean.** It holds no game files, no keys and no decryption tools, and that includes issues.
+
+What works is your own copy, version 1.9.0, extracted from your own console into `exefs/` and `romfs/`. See
+[Game files](game-files.md). The same files packed as a [NUP file](game-files.md#a-nup-file) work too: that format has no
+encryption. How you get there is up to you, and we can't help with that step. Requests for NSP or XCI support are deleted, and asking again or repeatedly gets the
+account banned from the repository.
 
 ### Which version of the game do I need?
 
@@ -56,6 +75,17 @@ newer copy, and asking for one in an issue gets the comment removed.
 Your extracted RomFS is incomplete: a complete 1.9.0 RomFS, with the update applied over the base game, has 41,062
 files. Setup refuses fewer, because the game crashes as soon as it reads a missing file. Extract your copy again. How you
 extract it is up to you, and we can't help with that part ([why](#how-do-i-get-the-game-files)).
+
+### Setup says "A game file is damaged" or "A file that isn't the game's"
+
+Setup checks individual files' sizes and checksums as well as the version and file count. "Damaged" means the named
+file differs from the original, through a bad copy or a mod. "A file that isn't the game's" means an extra file in
+`romfs/`. Setup lists them all (`savagewind.log` too), most of them before it copies anything.
+
+Restore the damaged file from your own clean 1.9.0 copy with the update applied, or remove the extra file from the
+folder you set up from, then choose **Set up game files** again. Translations and other game mods belong in the
+[Mods tab](#can-i-use-mods); keep the [DLC separate](game-files.md#the-dlc) too. If it still fails on the latest release,
+report it with `savagewind.log`.
 
 ### The loading screen never ends after boarding a Divine Beast
 
@@ -120,7 +150,9 @@ See [Saves](saves.md). Wii U and Cemu saves can be imported from **Savage Wind C
 
 ### Can I keep the game files on another drive?
 
-Yes: [Moving the data folder](data-folder.md).
+Yes. In Savage Wind Configuration, on the Game files page, choose a **Place for the game files** and set them up (again):
+they go there, and saves and settings stay where they are. Details, and how to move everything instead: [Moving the data
+folder](data-folder.md).
 
 ---
 
@@ -162,6 +194,21 @@ Long sessions are still being worked on, and memory use can grow as you play
 ([#640](https://github.com/Revivedx/SavageWindRecomp/issues/640)). Save often during long sessions, and tell us how
 long you played and attach the log.
 
+### It crashes in the old man's cutscene on top of the Temple of Time
+
+That crash, a few seconds into the cutscene before you get the paraglider (`exception c0000005`, every time), comes
+from a damaged copy of `Event/Demo154_2.sbeventpack` that goes around: the size is right, the contents aren't
+([#368](https://github.com/Revivedx/SavageWindRecomp/issues/368),
+[#1025](https://github.com/Revivedx/SavageWindRecomp/issues/1025)). Check it in a terminal in the Savage Wind folder:
+
+```
+certutil -hashfile extracted\romfs\Event\Demo154_2.sbeventpack SHA256
+```
+
+(On Linux, `sha256sum` on the same file in the data folder.) A good copy gives `b822e8a2dde222c17d249cb1ee465ee9f320e3313a729ef8097b74854997cab5`; the damaged one starts with
+`e74e7826`. With the damaged one, dump the game from your Switch again and set up the game files again: your save
+stays. Since Beta 1 the log names the damaged file at start, and the crash says so.
+
 ### A cutscene froze or broke
 
 Set the frame rate to 30 fps for that scene, then raise it afterwards. Then tell us which scene it was on
@@ -197,11 +244,20 @@ GPU, driver and position.
 
 ### Which upscaler should I use?
 
-Since Alpha 6, Video > Upscaler offers FSR 1, FSR 3, FSR 4 (AMD Radeon RX 9000) and NVIDIA DLSS (RTX cards; Savage
+Since Alpha 6, Video > Upscaler offers FSR 1, FSR 3, FSR 4 (AMD Radeon RX 6000 and newer) and NVIDIA DLSS (RTX cards; Savage
 Wind Configuration downloads NVIDIA's library). They gain the most where the graphics card is the limit: 4K, the Savage
 preset, Extreme shadows. Where the CPU is the limit (1080p on a fast card), they cost about as much as they save, and
 their anti-aliasing is the reason to use them there. DLSS and FSR 3 look best in Quality or Native mode; Ultra
 Performance is only offered on a 4K window.
+
+FSR 4 on an RX 6000 or RX 7000: AMD supports it there, with a model of its own for those cards, and Savage Wind lists it
+when AMD's library offers it. It takes more time per frame than FSR 3. On an RX 6800 XT at 1440p we have a report of it
+costing more than it saves, even in Performance, and we are looking into it
+([#1610](https://github.com/Revivedx/SavageWindRecomp/issues/1610)). If it lowers your fps, use FSR 3.
+
+FSR 4 on Linux: AMD ships its FSR 4 libraries for Windows only, and Savage Wind doesn't ship or download one for
+Linux. On an AMD Radeon, if an `amd_fidelityfx_upscaler_vk.so` with the FSR API is already next to the executable or in
+the data folder (or `SAVAGEWIND_FSR4_LIB` points at it), Savage Wind loads it; otherwise FSR 4 is not offered there.
 
 ### Does frame generation work everywhere?
 
@@ -232,7 +288,7 @@ Please don't open a new issue for it. Attach:
 - your settings and window size;
 - where you were in the game.
 
-In the game, press F12 (or the key below Esc, left of 1), type `report`, and paste what it copies. This helps a lot.
+In the game, press the key below Esc, left of 1 (`), type `report`, and paste what it copies. This helps a lot.
 
 Reports like these decide what gets optimized next, so they are the most useful thing an owner of an older PC can send.
 
@@ -280,7 +336,7 @@ We are looking at reports of high use. Please post your log on the issue ([#525]
 The game was made to run at 30 fps, and Savage Wind corrects each system that assumes that as it's found. Some still
 break: physics puzzles, doors, platforms or scripted scenes. Tell us which one on
 **[#425](https://github.com/Revivedx/SavageWindRecomp/issues/425)**, with a save from just before it. Going down to 30
-fps gets you past it.
+fps gets you past it: **F5** caps the frame rate at 30 until you press it again, without changing your setting.
 
 ---
 
@@ -356,6 +412,7 @@ a new one. The full list is on the [issue tracker](https://github.com/Revivedx/S
 | Crashes on Intel integrated graphics and Arc | `sparse_heap = off` in `savagewind.ini` | [#619](https://github.com/Revivedx/SavageWindRecomp/issues/619), [#596](https://github.com/Revivedx/SavageWindRecomp/issues/596), [#594](https://github.com/Revivedx/SavageWindRecomp/issues/594) |
 | Crash at startup on older Intel UHD graphics | Testers needed, attach your log | [#622](https://github.com/Revivedx/SavageWindRecomp/issues/622), [#589](https://github.com/Revivedx/SavageWindRecomp/issues/589) |
 | Crash after about two hours of play, memory grows | Restart the game now and then | [#640](https://github.com/Revivedx/SavageWindRecomp/issues/640) |
+| Crash in the old man's cutscene before the paraglider, every time | A damaged game file from a bad dump: [check it](#it-crashes-in-the-old-mans-cutscene-on-top-of-the-temple-of-time) and dump again | [#1025](https://github.com/Revivedx/SavageWindRecomp/issues/1025) |
 | High RAM use | None yet | [#525](https://github.com/Revivedx/SavageWindRecomp/issues/525) |
 
 ### Performance
@@ -371,7 +428,6 @@ a new one. The full list is on the [issue tracker](https://github.com/Revivedx/S
 
 | Problem | Workaround | Issue |
 |---|---|---|
-| Attack key follows the Sort / Sensor binding | None yet | [#608](https://github.com/Revivedx/SavageWindRecomp/issues/608) |
 | Map controls with mouse and keyboard | None yet | [#440](https://github.com/Revivedx/SavageWindRecomp/issues/440) |
 | Button prompts and layout on DualSense | None yet | [#604](https://github.com/Revivedx/SavageWindRecomp/issues/604) |
 | Gyro not found or wrong on some controllers and handhelds | Reworked for Alpha 6, testing: post your controller | [#136](https://github.com/Revivedx/SavageWindRecomp/issues/136) |
@@ -446,8 +502,8 @@ read from your folder and is never part of Savage Wind.
 
 ### What are the F keys for?
 
-F1 opens the overlay (with Cheats and more). F10 cycles the performance overlay. F12, or the key below Esc, opens the
-[console](CONTROL.md). All the keys: [Controls](controls.md).
+F1 opens the overlay (with Cheats and more). F10 cycles the performance overlay. The key below Esc (`) opens the
+[console](CONTROL.md); F12 is left free for Steam's screenshots. All the keys: [Controls](controls.md).
 
 ---
 
@@ -540,19 +596,34 @@ written for.
 
 ### Can I use mods?
 
-Yes, since Alpha 7. Put each mod in its own folder in the `mods` folder next to Savage
+Yes, since Beta 1. Put each mod in its own folder in the `mods` folder next to Savage
 Wind (`mods/<name>/romfs/Actor/...`, or `mods/<name>/Actor/...` directly), then turn it on in the **Mods** tab (Settings
 on the start screen, or F1 in game) and restart. The tab also sets the load order and shows conflicts. Mods made for
 the Switch version 1.9.0 fit best; Wii U and Cemu packs need adapting, because the file formats differ. On Alpha 6
 (0.6.0), a mod's `romfs` folder can be loaded with the launch option `SAVAGEWIND_ROMFS_OVERLAY=<folder>`.
 
+HD texture packs use the same mod folders (`mods/<name>/romfs/...`) and enabling steps above. For big packs, also turn
+on **Mods > HD texture packs > More memory for HD textures** (needs 16 GB of RAM), then restart Savage Wind. This gives the game 6 GB
+instead of its own 3 GB, using about 3 GB more RAM; it takes effect on the next start. More memory does not convert
+file formats or make an incompatible pack work.
+
 **Mods are other people's work.** Savage Wind doesn't check, test or support them, and isn't responsible for what they
-do, including if they break the game or your saves. Back up your saves before trying one, and turn every mod off before
-reporting a bug: a bug caused by a mod is closed right away, because we don't support what isn't ours. Savage Wind
+do, including if they break the game or your saves. Back up your saves before trying one. `savagewind.log` lists the
+mods each run loads, so a bug report with mods on first gets asked to try again with every mod off. If the bug is still
+there without mods, report it here as usual. If it goes away, a mod causes it: the report here is closed, and it belongs in
+[SWMM+'s issues](https://github.com/Revivedx/SWMMPlus/issues), where it's narrowed down to the mod at fault. Savage Wind
 releases never include mods, and mods must not be shared with game files in them
 ([#647](https://github.com/Revivedx/SavageWindRecomp/issues/647),
 [#645](https://github.com/Revivedx/SavageWindRecomp/issues/645)). In the future we may point to mods we've found to
 play well with Savage Wind.
+
+**Mods with code** (an `exefs/subsdk9` made with exlaunch or Skyline, such as Navi, or patches to the game's code:
+`.pchtxt`, `.ips`) install from [SWMM+](https://github.com/Revivedx/SWMMPlus) like any other: Savage Wind translates the
+mod's code, and the game's functions it changes, on your PC the first time (up to a minute) and runs them. It has to be
+made for version 1.9.0. That code has the same access to your PC as any other program, so only turn on mods from authors
+you trust. Changes a mod makes to the game's code once the game is running aren't supported; `savagewind.log` names what
+couldn't be applied. To start with the mods' files but without their code, use the launch option
+`SAVAGEWIND_NO_CODE_MODS=1`.
 
 Language packs for Savage Wind's own menus are separate: `lang/<language>.txt` in the data folder is read over the
 built-in translations ([menu language packs](menu-language-packs.md)).
@@ -613,8 +684,8 @@ game.
 
 ### What's planned next?
 
-The [Status](STATUS.md) page shows every part, how far it is and what's planned. Alpha 6 has the motion vector redesign
-for FSR and TAA as its main job.
+The [Status](STATUS.md) page shows every part, how far it is and what's planned. After Beta 1, Beta 2 has render
+interpolation as its main job: the game's physics at 30 fps and smooth pictures at any frame rate.
 
 ---
 

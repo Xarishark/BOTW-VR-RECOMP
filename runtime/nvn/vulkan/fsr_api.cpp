@@ -14,11 +14,20 @@
 #endif
 #include <windows.h>
 #else
+#include <dlfcn.h>
+#include "../../paths.h"
 #define __declspec(x)  // (ffx_api.h marks its functions dllexport; only their types are used here)
+// Linux: AMD ships no library, so this loads fsr4-vk's amd_fidelityfx_upscaler_vk.so, which exports the FSR API itself (no loader) and holds FSR 4 only.
+// It differs from AMD's DLLs in what it takes: the device from the SDK's older backend description (make_context),
+// VK_EXT_descriptor_buffer on the device (device.c),
+// its inputs in SHADER_READ_ONLY_OPTIMAL as COMPUTE_READ, float colour, and an exposure image unless the context works out its own (fsr_api_dispatch)
+#define FSR_SO "amd_fidelityfx_upscaler_vk.so"
 #endif
 #include <FidelityFX/api/api/include/vk/ffx_api_vk.h>
 #include <FidelityFX/api/upscalers/include/ffx_upscale.h>
 
+extern "C" void vk_pipelines_enter(void);  // (device.c)
+extern "C" void vk_pipelines_leave(void);
 static PfnFfxCreateContext create_context;
 static PfnFfxDestroyContext destroy_context;
 static PfnFfxQuery query;
@@ -51,6 +60,30 @@ extern "C" bool fsr_api_present(void) {
         return false;
     }
     have = 1;
+#else
+    // (SAVAGEWIND_FSR4_LIB, else next to the executable, else in the data folder: an AppImage's own folder is read-only)
+    char path[1200] = "";
+    const char *env = getenv("SAVAGEWIND_FSR4_LIB");
+    if (env && *env) snprintf(path, sizeof path, "%s", env);
+    else if (!rt_resource(FSR_SO, NULL, path, sizeof path)) snprintf(path, sizeof path, "%s/" FSR_SO, rt_data_root());
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    void *m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!m) {
+        LOG("[fsr] %s did not load (%s)\n", path, dlerror());
+        return false;
+    }
+    create_context = (PfnFfxCreateContext)dlsym(m, "ffxCreateContext");
+    destroy_context = (PfnFfxDestroyContext)dlsym(m, "ffxDestroyContext");
+    query = (PfnFfxQuery)dlsym(m, "ffxQuery");
+    dispatch = (PfnFfxDispatch)dlsym(m, "ffxDispatch");
+    if (!create_context || !destroy_context || !query || !dispatch) {
+        LOG("[fsr] %s lacks the FSR API's functions\n", path);
+        return false;
+    }
+    LOG("[fsr] loaded %s\n", path);
+    have = 1;
 #endif
     return have;
 }
@@ -63,10 +96,106 @@ static char ver_name[5][32];
 static std::atomic<bool> ver_have[5];
 static bool amd_gpu;
 
+static void layout(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = from, b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+}
+
+// SAVAGEWIND_FSR4_TEST=1 (#1610: on an RX 6800 XT FSR 4 took about three times what AMD measures): the GPU time of AMD's
+// dispatch in the log, FSR4_TEST_FRAMES frames each of: as usual, its pipelines without the device's bounds checks on
+// buffers (robustBufferAccess, VK_EXT_pipeline_robustness), the inputs handed over in the layout AMD's manual asks for,
+// and both. Twice over, then as usual. SAVAGEWIND_FSR4_VARIANT=0-3: that one, all the time.
+#define FSR4_TEST_FRAMES 400
+#define FSR4_TEST_SKIP 100  // (after a switch: a context made again, its history, the GPU's clock)
+#define FSR4_TEST_RING 8
+extern "C" bool vk_pipeline_robustness(void);  // (device.c)
+enum { VAR_NO_ROBUST = 1, VAR_READ_LAYOUT = 2 };
+static int variant, ctx_variant;
+static int norobust_pipes;
+static const char *const variant_name[4] = {"as usual", "no bounds checks", "read-only layouts", "no bounds checks, read-only layouts"};
+
+static VkResult VKAPI_PTR compute_pipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                            const VkAllocationCallbacks *a, VkPipeline *out) {
+    if (!(variant & VAR_NO_ROBUST) || !vk_pipeline_robustness() || n > 8) return vkCreateComputePipelines(dev, cache, n, ci, a, out);
+    VkComputePipelineCreateInfo c[8];
+    VkPipelineRobustnessCreateInfoEXT r[8];
+    for (uint32_t i = 0; i < n; i++) {
+        r[i] = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT, ci[i].pNext};
+        r[i].storageBuffers = r[i].uniformBuffers = r[i].vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        r[i].images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
+        c[i] = ci[i];
+        c[i].pNext = &r[i];
+    }
+    norobust_pipes += (int)n;
+    return vkCreateComputePipelines(dev, cache, n, c, a, out);
+}
+
+static struct {
+    VkQueryPool pool;
+    bool used[FSR4_TEST_RING];
+    int slot, frames, count, round;
+    double sum, lo, hi, ns;
+    bool on, done;
+} tm;
+
+static void test_begin(const Fsr3Dispatch *d) {  // (before the context is looked at: it picks this frame's variant)
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("SAVAGEWIND_FSR4_VARIANT"), *t = getenv("SAVAGEWIND_FSR4_TEST");
+        mode = t && atoi(t) ? 1 : 0;
+        if (v) variant = atoi(v) & 3;
+        if (mode) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(d->phys, &p);
+            tm.ns = p.limits.timestampPeriod;
+            VkQueryPoolCreateInfo q = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            q.queryType = VK_QUERY_TYPE_TIMESTAMP, q.queryCount = 2 * FSR4_TEST_RING;
+            tm.on = p.limits.timestampComputeAndGraphics && vkCreateQueryPool(d->dev, &q, nullptr, &tm.pool) == VK_SUCCESS;
+            LOG("[fsr-test] GPU time of AMD's upscaler: %s, pipelines without bounds checks %s\n", tm.on ? "on" : "no timestamps here",
+                vk_pipeline_robustness() ? "possible" : "not possible here");
+        }
+    }
+    if (!tm.on) return;
+    tm.slot = (tm.slot + 1) % FSR4_TEST_RING;
+    if (tm.used[tm.slot]) {  // (this slot's last frame, FSR4_TEST_RING back: the GPU is done with it, or it is left out)
+        uint64_t t[2];
+        if (vkGetQueryPoolResults(d->dev, tm.pool, 2 * tm.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            tm.frames > FSR4_TEST_SKIP && t[1] > t[0]) {
+            double ms = (double)(t[1] - t[0]) * tm.ns / 1e6;
+            if (!tm.count || ms < tm.lo) tm.lo = ms;
+            if (!tm.count || ms > tm.hi) tm.hi = ms;
+            tm.sum += ms, tm.count++;
+        }
+    }
+    if (++tm.frames > FSR4_TEST_FRAMES + FSR4_TEST_SKIP) {
+        LOG("[fsr-test] %ux%u -> %ux%u, %s: %.2f ms on the GPU (%.2f to %.2f, %d frames)\n", d->color.width, d->color.height,
+            d->output.width, d->output.height, variant_name[variant], tm.count ? tm.sum / tm.count : 0, tm.lo, tm.hi, tm.count);
+        tm.frames = tm.count = 0, tm.sum = 0;
+        if (!tm.done && !getenv("SAVAGEWIND_FSR4_VARIANT")) {
+            variant = (variant + 1) & 3;
+            if (!variant && ++tm.round == 2) tm.done = true, LOG("[fsr-test] done: you can close the game\n");
+        }
+    }
+}
+
+static void test_mark(VkCommandBuffer cb, int which) {
+    if (!tm.on) return;
+    if (!which) vkCmdResetQueryPool(cb, tm.pool, 2 * tm.slot, 2);
+    vkCmdWriteTimestamp(cb, which ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, tm.pool, 2 * tm.slot + which);
+    tm.used[tm.slot] = true;
+}
+
 // The device functions handed to the DLL: an extension's KHR name this device was not made with is the core
 // function it was promoted to (as fsr3.cpp's backend wants)
 static PFN_vkVoidFunction VKAPI_PTR device_proc(VkDevice dev, const char *name) {
     PFN_vkVoidFunction f = vkGetDeviceProcAddr(dev, name);
+    if (f && !strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)compute_pipelines;
     size_t n = strlen(name);
     if (!f && n > 3 && n < 128 && !strcmp(name + n - 3, "KHR")) {
         char core[128];
@@ -143,11 +272,66 @@ static uint32_t ctx_rw, ctx_rh, ctx_ow, ctx_oh;
 
 extern "C" void vk_wait_idle_for_contexts(void);  // (device.c)
 
+#ifndef _WIN32
+// Images of the context's own (fsr4-vk): the exposure, a 1x1 R32F of 1 (it takes no frame without one unless the context has auto exposure),
+// and the scene as RGBA16F when the game's is a format fsr4-vk does not read (SDR: 10-bit)
+struct OwnImage { VkImage image; VkDeviceMemory mem; };
+static OwnImage own_exposure, own_colour;
+static VkDevice ctx_dev;
+static bool exposure_filled;
+static VkFormat ctx_format;
+static bool ctx_hdr;
+
+static void own_free(VkDevice dev, OwnImage *o) {
+    if (o->image) vkDestroyImage(dev, o->image, nullptr);
+    if (o->mem) vkFreeMemory(dev, o->mem, nullptr);
+    *o = {};
+}
+
+static bool own_make(const Fsr3Dispatch *d, VkFormat format, uint32_t w, uint32_t h, OwnImage *o) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = format, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateImage(d->dev, &ci, nullptr, &o->image) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(d->dev, o->image, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(d->phys, &mp);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size, ai.memoryTypeIndex = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; i++)
+        if ((mr.memoryTypeBits & 1u << i) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            ai.memoryTypeIndex = i;
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d->dev, &ai, nullptr, &o->mem) != VK_SUCCESS ||
+        vkBindImageMemory(d->dev, o->image, o->mem, 0) != VK_SUCCESS) {
+        own_free(d->dev, o);
+        return false;
+    }
+    return true;
+}
+
+static bool reads_colour(VkFormat f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+}
+// HDR's scene is linear light past 1 in RGBA16F (docs/hdr.md): an HDR context with auto exposure, as an LDR one is told the colours stay within 0..1.
+// SAVAGEWIND_FSR4_HDR=0: the LDR context with HDR too (testing)
+static bool hdr_scene(VkFormat f) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_FSR4_HDR") || atoi(getenv("SAVAGEWIND_FSR4_HDR")) != 0;
+    return on && f == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+#endif
+
 extern "C" void fsr_api_destroy(void) {
     if (!ctx) return;
     vk_wait_idle_for_contexts();
     destroy_context(&ctx, nullptr);
     ctx = nullptr;
+#ifndef _WIN32
+    own_free(ctx_dev, &own_exposure);
+    own_free(ctx_dev, &own_colour);
+#endif
 }
 
 // (the DLL's own messages: a line is logged once in a row, and at most 24 in a run)
@@ -155,7 +339,13 @@ static void message(uint32_t type, const wchar_t *msg) {
     static char last[512];
     static int logged;
     char buf[512];
+#ifdef _WIN32
     snprintf(buf, sizeof buf, "%ls", msg);
+#else
+    size_t n = 0;  // (%ls stops at the first character the C locale has no bytes for)
+    for (; msg && msg[n] && n < sizeof buf - 1; n++) buf[n] = msg[n] < 0x80 ? (char)msg[n] : '?';
+    buf[n] = 0;
+#endif
     if (!strcmp(buf, last) || logged >= 24) return;
     memcpy(last, buf, sizeof last);
     logged++;
@@ -172,7 +362,8 @@ static bool env_on(const char *name) {
 static bool linear_colour(void) { static int on = -1; if (on < 0) on = env_on("SAVAGEWIND_FSR4_LINEAR"); return on; }
 static bool debug_view(void) { static int on = -1; if (on < 0) on = env_on("SAVAGEWIND_FSR3_VIEW"); return on; }
 
-static bool make_context(const Fsr3Dispatch *d, int major) {
+// (rw x rh -> ow x oh: the largest scene and output the context takes, at least this frame's: fits() below)
+static bool make_context(const Fsr3Dispatch *d, int major, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
     fsr_api_destroy();
     ffxCreateContextDescUpscale cd = {};
     cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
@@ -182,8 +373,15 @@ static bool make_context(const Fsr3Dispatch *d, int major) {
     cd.flags = env_on("SAVAGEWIND_FSR3_DEBUG") ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0;
     if (debug_view()) cd.flags |= FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION;
     if (major == 4 && !linear_colour()) cd.flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
-    cd.maxRenderSize = {d->color.width, d->color.height};
-    cd.maxUpscaleSize = {d->output.width, d->output.height};
+#ifndef _WIN32
+    bool hdr = hdr_scene(d->color.format);
+    if (hdr) {
+        cd.flags &= ~(uint32_t)FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+        cd.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+    }
+#endif
+    cd.maxRenderSize = {rw, rh};
+    cd.maxUpscaleSize = {ow, oh};
     cd.fpMessage = message;
     dev_ctx = {d->dev, d->phys, device_proc};
     ffxCreateBackendVKDesc bd = {};
@@ -200,32 +398,61 @@ static bool make_context(const Fsr3Dispatch *d, int major) {
     // (FSR 3: the 3.1.6 asked for by id. FSR 4: no version asked for, so the DLL picks its newest, which may be a
     // driver's own newer build; AMD's docs: an override turns that choice off)
     if (major != 4) vd.header.pNext = &ov.header;
+#ifndef _WIN32
+    ffxCreateBackendVKDesc_DEPRECATED old_bd = {};
+    old_bd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+    old_bd.vkDevice = d->dev, old_bd.vkPhysicalDevice = d->phys, old_bd.vkDeviceProcAddr = device_proc;
+    (major != 4 ? ov.header.pNext : vd.header.pNext) = &old_bd.header;
+#endif
+    norobust_pipes = 0;
+    vk_pipelines_enter();  // (it makes its pipelines: device.c cache_gate)
     ffxReturnCode_t e = create_context(&ctx, &cd.header, nullptr);
+    vk_pipelines_leave();
     if (e != FFX_API_RETURN_OK) {
-        LOG("[fsr] FSR %s context %ux%u -> %ux%u: error %u\n", ver_name[major], d->color.width, d->color.height,
-            d->output.width, d->output.height, (unsigned)e);
+        LOG("[fsr] FSR %s context %ux%u -> %ux%u: error %u\n", ver_name[major], rw, rh, ow, oh, (unsigned)e);
         ctx = nullptr;
         return false;
     }
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     const char *got = query(&ctx, &pv.header) == FFX_API_RETURN_OK && pv.versionName ? pv.versionName : "?";
-    ctx_major = major;
-    ctx_rw = d->color.width, ctx_rh = d->color.height, ctx_ow = d->output.width, ctx_oh = d->output.height;
+    ctx_major = major, ctx_variant = variant;
+    if (norobust_pipes) LOG("[fsr] %d pipelines without bounds checks on buffers\n", norobust_pipes);
+#ifndef _WIN32
+    ctx_dev = d->dev;
+    ctx_format = d->color.format, ctx_hdr = hdr, exposure_filled = false;
+    if ((!hdr && !own_make(d, VK_FORMAT_R32_SFLOAT, 1, 1, &own_exposure)) ||
+        (!reads_colour(d->color.format) &&
+         !own_make(d, VK_FORMAT_R16G16B16A16_SFLOAT, d->color.width, d->color.height, &own_colour))) {
+        LOG("[fsr] FSR %s context: no memory for its exposure or colour image\n", ver_name[major]);
+        fsr_api_destroy();
+        return false;
+    }
+#endif
+    ctx_rw = rw, ctx_rh = rh, ctx_ow = ow, ctx_oh = oh;
     LOG("[fsr] AMD FSR API context %ux%u -> %ux%u (asked for %s, got %s)\n", ctx_rw, ctx_rh, ctx_ow, ctx_oh,
         major == 4 ? "the newest" : ver_name[major], got);
+#ifndef _WIN32
+    LOG("[fsr] fsr4-vk: %s colour%s\n", hdr ? "HDR, auto exposure," : "LDR, exposure 1,",
+        own_colour.image ? " (copied to RGBA16F)" : "");
+#endif
     return true;
 }
 
 // SWR's images are all left in VK_IMAGE_LAYOUT_GENERAL: the COMMON state, which the DLL transitions from and back to
-static FfxApiResource resource(const Fsr3Image *m, bool uav) {
+static FfxApiResource resource(const Fsr3Image *m, bool uav, bool read_layout = false) {
     FfxApiResourceDescription rd = {};
     rd.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
     rd.format = ffxApiGetSurfaceFormatVK(m->format);
     rd.width = m->width, rd.height = m->height, rd.depth = 1, rd.mipCount = 1;
     rd.flags = FFX_API_RESOURCE_FLAGS_NONE;
     rd.usage = uav ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY;
-    return ffxApiGetResourceVK((void *)m->image, rd, FFX_API_RESOURCE_STATE_COMMON);
+#ifdef _WIN32
+    return ffxApiGetResourceVK((void *)m->image, rd, read_layout ? FFX_API_RESOURCE_STATE_COMPUTE_READ : FFX_API_RESOURCE_STATE_COMMON);
+#else
+    return ffxApiGetResourceVK((void *)m->image, rd, uav ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS
+                                                         : FFX_API_RESOURCE_STATE_COMPUTE_READ);
+#endif
 }
 
 static bool failed[5];  // (a version that failed once is not tried again this run)
@@ -233,18 +460,90 @@ extern "C" bool fsr_api_usable(int major) { return fsr_api_has(major) && !failed
 
 extern "C" bool fsr_api_dispatch(const Fsr3Dispatch *d, int major) {
     if (!fsr_api_usable(major)) return false;
-    if ((!ctx || ctx_major != major || d->color.width != ctx_rw || d->color.height != ctx_rh ||
-         d->output.width != ctx_ow || d->output.height != ctx_oh) && !make_context(d, major)) {
+#ifndef _WIN32
+    // (a 10-bit integer scene cannot be copied to float by a blit: the built-in FSR 3.1 takes it)
+    if (!reads_colour(d->color.format) && d->color.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        LOG("[fsr] FSR %s: no path for the scene's format %d\n", ver_name[major], (int)d->color.format);
         failed[major] = true;
         return false;
     }
+    if (ctx && d->color.format != ctx_format) fsr_api_destroy();  // (HDR turned on or off: another context)
+#endif
+    // A context takes any scene and output up to the sizes it was made for (FSR 3.1's renderSize and upscaleSize), so
+    // a smaller frame keeps it: the 16:9 scene of an event on an ultrawide screen, or a lower render scale. Making it
+    // again waited for the GPU to go idle and built FSR 4's pipelines, a stall of up to a second each way at every
+    // item-get or chest event (#1595). A larger frame makes it again at the larger of both sizes, so the two settle.
+    // (fsr4-vk on Linux copies an unread scene format into an image of the context's size: that one keeps exact sizes)
+    test_begin(d);
+    bool no_robust = (variant ^ ctx_variant) & VAR_NO_ROBUST;  // (other pipelines: the context made again)
+    bool fits = ctx && !no_robust && ctx_major == major && d->color.width <= ctx_rw && d->color.height <= ctx_rh &&
+                d->output.width <= ctx_ow && d->output.height <= ctx_oh;
+#ifndef _WIN32
+    if (fits && own_colour.image && (d->color.width != ctx_rw || d->color.height != ctx_rh)) fits = false;
+#endif
+    if (!fits) {
+        bool grow = ctx && ctx_major == major;
+        uint32_t rw = grow && ctx_rw > d->color.width ? ctx_rw : d->color.width;
+        uint32_t rh = grow && ctx_rh > d->color.height ? ctx_rh : d->color.height;
+        uint32_t ow = grow && ctx_ow > d->output.width ? ctx_ow : d->output.width;
+        uint32_t oh = grow && ctx_oh > d->output.height ? ctx_oh : d->output.height;
+#ifndef _WIN32
+        if (!reads_colour(d->color.format)) rw = d->color.width, rh = d->color.height;
+#endif
+        if (!make_context(d, major, rw, rh, ow, oh)) {
+            failed[major] = true;
+            return false;
+        }
+    }
+    // (another size than the last frame's: its history does not line up with this frame)
+    static uint32_t last_rw, last_rh, last_ow, last_oh;
+    bool resized = d->color.width != last_rw || d->color.height != last_rh || d->output.width != last_ow ||
+                   d->output.height != last_oh;
+    last_rw = d->color.width, last_rh = d->color.height, last_ow = d->output.width, last_oh = d->output.height;
     ffxDispatchDescUpscale dd = {};
     dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     dd.commandList = (void *)d->cb;
-    dd.color = resource(&d->color, false);
-    dd.depth = resource(&d->depth, false);
-    dd.motionVectors = resource(&d->motion, false);
-    dd.reactive = resource(&d->reactive, false);
+    bool rl = false;
+#ifdef _WIN32
+    rl = (variant & VAR_READ_LAYOUT) != 0;
+    const VkImage in[4] = {d->color.image, d->depth.image, d->motion.image, d->reactive.image};
+    if (rl) for (VkImage im : in) layout(d->cb, im, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#endif
+    dd.color = resource(&d->color, false, rl);
+#ifndef _WIN32
+    const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL, R = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        T = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (own_colour.image) {
+        Fsr3Image c = {own_colour.image, VK_FORMAT_R16G16B16A16_SFLOAT, d->color.width, d->color.height};
+        VkImageBlit blit = {};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = blit.dstOffsets[1] = {(int32_t)c.width, (int32_t)c.height, 1};
+        layout(d->cb, c.image, VK_IMAGE_LAYOUT_UNDEFINED, T);
+        vkCmdBlitImage(d->cb, d->color.image, G, c.image, T, 1, &blit, VK_FILTER_NEAREST);
+        layout(d->cb, c.image, T, R);
+        dd.color = resource(&c, false);
+    } else {
+        layout(d->cb, d->color.image, G, R);
+    }
+    if (own_exposure.image) {
+        if (!exposure_filled) {
+            const VkClearColorValue one = {{1.0f, 0.0f, 0.0f, 0.0f}};
+            layout(d->cb, own_exposure.image, VK_IMAGE_LAYOUT_UNDEFINED, T);
+            vkCmdClearColorImage(d->cb, own_exposure.image, T, &one, 1, &whole);
+            layout(d->cb, own_exposure.image, T, R);
+            exposure_filled = true;
+        }
+        Fsr3Image x = {own_exposure.image, VK_FORMAT_R32_SFLOAT, 1, 1};
+        dd.exposure = resource(&x, false);
+    }
+    layout(d->cb, d->depth.image, G, R);
+    layout(d->cb, d->motion.image, G, R);
+    layout(d->cb, d->reactive.image, G, R);
+#endif
+    dd.depth = resource(&d->depth, false, rl);
+    dd.motionVectors = resource(&d->motion, false, rl);
+    dd.reactive = resource(&d->reactive, false, rl);
     dd.output = resource(&d->output, true);
     dd.jitterOffset = {d->jitter[0], d->jitter[1]};
     dd.motionVectorScale = {d->motion_scale[0], d->motion_scale[1]};
@@ -254,15 +553,29 @@ extern "C" bool fsr_api_dispatch(const Fsr3Dispatch *d, int major) {
     dd.sharpness = d->sharpness;
     dd.frameTimeDelta = d->dt_ms;
     dd.preExposure = 1.0f;
-    dd.reset = d->reset;
+    dd.reset = d->reset || resized;
     dd.cameraNear = d->near_;
     dd.cameraFar = d->far_;
     dd.cameraFovAngleVertical = d->fov_y;
     dd.viewSpaceToMetersFactor = 1.0f;  // (BOTW's units are meters)
     if (major == 4 && !linear_colour()) dd.flags |= FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+#ifndef _WIN32
+    if (ctx_hdr) dd.flags &= ~(uint32_t)FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+#endif
     if (debug_view()) dd.flags |= FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW;
     vk_gpuprof_mark(d->cb, major == 4 ? "AMD FSR 4 upscale" : "AMD FSR API upscale");  // (SAVAGEWIND_GPUPROF_AT)
+    test_mark(d->cb, 0);
     ffxReturnCode_t e = dispatch(&ctx, &dd.header);
+    test_mark(d->cb, 1);
+#ifdef _WIN32
+    if (rl) for (VkImage im : in) layout(d->cb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+#endif
+#ifndef _WIN32
+    if (!own_colour.image) layout(d->cb, d->color.image, R, G);
+    layout(d->cb, d->depth.image, R, G);
+    layout(d->cb, d->motion.image, R, G);
+    layout(d->cb, d->reactive.image, R, G);
+#endif
     vk_gpuprof_mark(d->cb, "after the AMD FSR API upscale");
     if (e != FFX_API_RETURN_OK) {
         static int logged;

@@ -57,15 +57,23 @@
 #include "../dsu.h"
 #ifdef __linux__
 #include "../deck_imu.h"
+#include "../nvn/output_scale.h"  // (rt_mirror: Mirrored world, off in VR)
 #endif
 
 #define PI 3.14159265358979323846
 #define SAMPLE_NS 5000000ull  // the Switch's sensor rate, 200 Hz
 #define NSAMPLES 16           // states kept per handle (BOTW reads 16)
 #define KP 0.6                // gravity's pull on the tilt, per radian of error per second
+#define PULL_FULL 0.7         // ... whole up to this turn rate (rad/s), then less,
+#define PULL_NONE 2.5         // ... and none from this one (fuse_gyro)
 #define TILT_PER_PIXEL (0.2 * PI / 180)
 #define PITCH_MAX (85 * PI / 180)
 #define VALVE_VENDOR 0x28de
+#define NINTENDO_VENDOR 0x057e  // (Pro Controller, Joy-Con: SDL's Switch driver starts them itself)
+#define DECK_PRODUCT 0x1205              // (the Steam Deck's own controls; deck_imu owns their sensors)
+#define PAD_POLL_REARM_NS 1200000000ull  // (poll: re-arm the sensors after this long with no new sample)
+#define ACCEL_MIN_SQ 0.01                // (accelerometer sanity, squared magnitude in G)
+#define ACCEL_MAX_SQ 100000.0
 
 typedef struct {
     int64_t delta_time;       // ns since the previous sample
@@ -126,6 +134,8 @@ static double sens_y(void) {  // (vertical aiming, a fraction of sens)
     return k >= 0.5f && k <= 2 ? k : 1;
 }
 
+enum { BY_MOUSE, BY_DRAG, BY_STICKS, BY_KEYS };  // what turns the virtual controller
+
 // ---- the source orientation (main thread writes, the game's controller thread reads)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -136,16 +146,22 @@ static struct {
     double bias[3];         // its gyroscope at rest (rad/s, Switch axes)
     double mean[3], var[3]; // its gyroscope's recent mean and variance (rad/s, (rad/s)^2; ~0.2 s)
     double acc_mean, acc_var;  // its accelerometer's recent strength, mean and variance (G, G^2; ~0.2 s)
+    double acc_rest;           // its accelerometer's strength lying or held still (G; 0: not seen yet): sensor_accel
     double gyro_sd;         // (the log: the gyroscope's spread just now, rad/s)
     double acc[3];          // last accelerometer reading (G, gravity's direction, Switch axes)
     double lin[3];          // ... beyond gravity
     uint64_t gyro_ts;       // last gyroscope reading's sensor time (ns)
     float last_gyro[3];     // last gyroscope reading as SDL gave it (a report repeated: the same time and values)
+    double still_s;         // how long it has been lying still (seconds of readings)
+    double lying_s;         // above 0: lying still, or moved only just now (sensors_lying)
+    double turned[3];       // its turn over about the last two seconds (rad, Switch axes)
     bool tilt_held;
     // The virtual controller (no sensors needed): continuous angles in radians, so whole turns keep their winding.
     // The tilt key's mouse, the drag at a shrine apparatus and the sticks of a controller without a gyroscope add to
     // tilt_*; the gyro keys turn `keyboard` (degrees). Outside an apparatus a let-go tilt levels again.
     double tilt_pitch, tilt_roll, tilt_yaw;
+    int by;                            // what turned it last (BY_*)
+    uint64_t used_ns;                  // ... and when
     PcGyro keyboard;
     int key_pitch, key_roll, key_yaw;  // gyro keys held: -1 / 0 / 1 per axis
     bool recenter;                     // the recenter key: take the nearest level pose, drop the turns still to come
@@ -195,6 +211,10 @@ static struct {
     // at a time. A DSU server that answers comes before it; a controller's own sensors (with a rate) don't (from #860).
     bool unrated;
     uint64_t acc_time, gyro_time, acc_ts, gyro_ts;
+    uint64_t event_gyro_time, event_accel_time;   // (last accepted pad sensor event per sensor; gates the poll)
+    uint64_t sample_time, rearm_time, settle_ns;  // (poll: last accepted sample, next re-arm allowed, ignore-samples-until)
+    uint8_t rearm_count;                          // (poll: re-arm attempts since the last accepted sample)
+    float polled_gyro[3], polled_accel[3];        // (poll: last values read, for change detection)
     float acc[3];
     int source;              // SRC_*
     unsigned epoch, dsu_generation;
@@ -212,9 +232,14 @@ static struct {
     float dev_acc_v[3];
 } backend;
 
+// A sensor with no rate (the handheld's own, lent by SDL's sensor fusion) is read by Windows only when it changes: on
+// a ROG Ally lying still, or held steady while aiming, nothing came for a third of a second and more, the source went
+// to none, came back with the next reading and the aim started over each time, so the bow's view went up and down in
+// Automatic (#1501: 29 drops in one run). Quiet is not gone for it: once it has given readings it stays in use.
 static bool native_fresh(uint64_t now) {
-    return backend.enabled && backend.acc_time && backend.gyro_time &&
-           now - backend.acc_time < DSU_TIMEOUT_NS && now - backend.gyro_time < DSU_TIMEOUT_NS;
+    if (!backend.enabled || !backend.acc_time || !backend.gyro_time) return false;
+    if (backend.unrated) return true;
+    return now - backend.acc_time < DSU_TIMEOUT_NS && now - backend.gyro_time < DSU_TIMEOUT_NS;
 }
 
 // Whether the controller's sensors come before DSU now
@@ -236,8 +261,10 @@ static void select_motion(int source) {
     memset(g.var, 0, sizeof g.var);
     memset(g.lin, 0, sizeof g.lin);
     memset(g.last_gyro, 0, sizeof g.last_gyro);
+    g.still_s = g.lying_s = 0;
+    memset(g.turned, 0, sizeof g.turned);
     g.acc[0] = g.acc[1] = 0, g.acc[2] = -1;
-    g.acc_mean = 1, g.acc_var = g.gyro_sd = 0;
+    g.acc_mean = 1, g.acc_var = g.gyro_sd = 0, g.acc_rest = 0;
     hs.host_ns = 0, hs.bad_run = 0;
     memset(&ck, 0, sizeof ck);
 }
@@ -254,7 +281,10 @@ bool motion_has_sensors(void) {
 // leave the controllers behind it alone, so the game never saw their gyroscopes (#136, #812). They are opened anyway,
 // for their sensors only: their buttons never reach the game (motion_pad_sensor_only), Steam's virtual pad keeps
 // those. Valve's own stay hidden: SDL's Steam Controller and Deck drivers reset the controller's settings, which Steam
-// is using (the Deck's sensors are read from its HID node instead). SAVAGEWIND_STEAM_SENSORS=0: leave them all hidden.
+// is using (the Deck's sensors are read from its HID node instead). Nintendo's too: SDL's Switch driver starts a Pro
+// Controller or a Joy-Con with its own commands, and about 20 s later Steam's reads of it failed, Steam closed it and
+// opened it again, and its virtual pad no longer reached the game at all (#136). SAVAGEWIND_STEAM_SENSORS=0: leave
+// them all hidden.
 static struct { uint16_t vendor, product; } hidden[16];
 static int nhidden;
 
@@ -277,7 +307,7 @@ void motion_before_sdl_init(void) {
             ok = end != q && (*end == ',' || *end == ' ' || !*end);
         }
         if (ok && vendor <= 0xffff && product <= 0xffff) {
-            if (vendor == VALVE_VENDOR) {
+            if (vendor == VALVE_VENDOR || vendor == NINTENDO_VENDOR) {
                 int n = snprintf(keep + kept, sizeof keep - kept, "%s0x%04lx/0x%04lx", kept ? "," : "", vendor, product);
                 if (n > 0 && (size_t)n < sizeof keep - kept) kept += n;
             } else if (nhidden < (int)(sizeof hidden / sizeof *hidden)) {
@@ -351,6 +381,29 @@ static bool pad_sensors(SDL_Gamepad *p) {
     return p && SDL_GamepadHasSensor(p, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(p, SDL_SENSOR_ACCEL);
 }
 
+// Steam Input's virtual pad: Valve's ids, or (on Linux) the ids of the controller it stands for, with a Steam handle (#1406)
+static bool steam_virtual(SDL_Gamepad *p) {
+    return p && (SDL_GetGamepadVendor(p) == VALVE_VENDOR || SDL_GetGamepadSteamHandle(p));
+}
+
+// Steam's Linux virtual pad can retain the real pad's USB ids. Match a unique hidden sensor
+// with those ids even when a handheld's virtual controller is also connected. Never guess
+// between two identical pads, or borrow an external sensor for the handheld's own controls.
+static SDL_Gamepad *steam_sensor_match(SDL_Gamepad *in_use, SDL_Gamepad *const *pads, int n) {
+    if (!in_use) return NULL;
+    uint16_t vendor = SDL_GetGamepadVendor(in_use), product = SDL_GetGamepadProduct(in_use);
+    if (!vendor || !product || vendor == VALVE_VENDOR) return NULL;
+    SDL_Gamepad *match = NULL;
+    for (int i = 0; i < n; i++) {
+        SDL_Gamepad *p = pads[i];
+        if (p == in_use || !pad_sensors(p) || !input_pad_sensor_only(p) || steam_virtual(p)) continue;
+        if (SDL_GetGamepadVendor(p) != vendor || SDL_GetGamepadProduct(p) != product) continue;
+        if (match) return NULL;
+        match = p;
+    }
+    return match;
+}
+
 // The controllers changed (one connected, gone or now in use, or two found to be twins): which one's sensors to take
 void motion_pads(SDL_Gamepad *in_use, SDL_Gamepad *const *pads, int n) {
     int mode = g_settings.motion_source;
@@ -363,20 +416,22 @@ void motion_pads(SDL_Gamepad *in_use, SDL_Gamepad *const *pads, int n) {
             SDL_Gamepad *steam = NULL;
             int nsteam = 0, nvirtual = 0;
             for (int i = 0; i < n && !want; i++) {
-                if (SDL_GetGamepadVendor(pads[i]) == VALVE_VENDOR && !pad_sensors(pads[i])) nvirtual++;
+                if (steam_virtual(pads[i]) && !pad_sensors(pads[i])) nvirtual++;
                 if (pads[i] == in_use || !pad_sensors(pads[i])) continue;
                 if (motion_pads_twins(id, SDL_GetGamepadID(pads[i]))) want = pads[i], why = PAD_TWIN;
-                else if (motion_pad_sensor_only(pads[i])) steam = pads[i], nsteam++;
+                else if (input_pad_sensor_only(pads[i])) steam = pads[i], nsteam++;
             }
+            if (!want && steam_virtual(in_use))
+                want = steam_sensor_match(in_use, pads, n), why = want ? PAD_STEAM : PAD_NONE;
             // Steam Input's only gamepad in use and one controller it hides with sensors: that one, before any press
             // (with more - the Deck's own controls and a DualSense - the presses tell which is behind which)
-            if (!want && nsteam == 1 && nvirtual == 1 && SDL_GetGamepadVendor(in_use) == VALVE_VENDOR)
+            if (!want && nsteam == 1 && nvirtual == 1 && steam_virtual(in_use))
                 want = steam, why = PAD_STEAM;
         }
     }
     static SDL_Gamepad *logged = (SDL_Gamepad *)1;  // (the controller in use the last "no motion sensors" line named)
     pthread_mutex_lock(&g_lock);
-    backend.steam_pad = in_use && !pad_sensors(in_use) && SDL_GetGamepadVendor(in_use) == VALVE_VENDOR;
+    backend.steam_pad = in_use && !pad_sensors(in_use) && steam_virtual(in_use);
     snprintf(backend.in_use, sizeof backend.in_use, "%s", in_use && SDL_GetGamepadName(in_use) ? SDL_GetGamepadName(in_use) : "");
     if (want == backend.pad) {
         if (want) backend.pad_why = why;
@@ -399,6 +454,9 @@ void motion_pads(SDL_Gamepad *in_use, SDL_Gamepad *const *pads, int n) {
     backend.unrated = on && !(rate > 0);
     snprintf(backend.pad_name, sizeof backend.pad_name, "%s", on && SDL_GetGamepadName(want) ? SDL_GetGamepadName(want) : "");
     backend.acc_time = backend.gyro_time = backend.acc_ts = backend.gyro_ts = 0;
+    backend.sample_time = backend.rearm_time = backend.settle_ns = backend.event_gyro_time = backend.event_accel_time = 0, backend.rearm_count = 0;
+    memset(backend.polled_gyro, 0, sizeof backend.polled_gyro); memset(backend.polled_accel, 0, sizeof backend.polled_accel);
+    memset(backend.acc, 0, sizeof backend.acc);  // (no stale gravity from the previous controller)
     if (backend.source == SRC_PAD) select_motion(SRC_NONE);
     hs.period = rate > 1 ? 1.0 / rate : 0, hs.host_ns = 0, hs.bad_run = 0;
     memset(&ck, 0, sizeof ck);
@@ -420,7 +478,7 @@ void motion_pads(SDL_Gamepad *in_use, SDL_Gamepad *const *pads, int n) {
             some ? " SDL can use" : "",
             mode == MOTION_SOURCE_OFF ? "motion source Off"
             : mode == MOTION_SOURCE_DSU ? "motion source DSU"
-            : SDL_GetGamepadVendor(in_use) == VALVE_VENDOR ? "Steam Input's gamepad; the Deck's own sensors, a "
+            : steam_virtual(in_use) ? "Steam Input's gamepad; the Deck's own sensors, a "
                                                              "DSU server, or the tilt key and the mouse tilt it"
                                                            : "a DSU server, or the tilt key and the mouse tilt it");
     }
@@ -438,6 +496,8 @@ void motion_pad_removed(SDL_Gamepad *p) {
         backend.pad = NULL, backend.pad_id = 0, backend.pad_why = PAD_NONE, backend.enabled = backend.unrated = false;
         backend.pad_name[0] = 0;
         backend.acc_time = backend.gyro_time = 0;
+        backend.sample_time = backend.rearm_time = backend.settle_ns = backend.event_gyro_time = backend.event_accel_time = 0, backend.rearm_count = 0;
+        memset(backend.polled_gyro, 0, sizeof backend.polled_gyro); memset(backend.polled_accel, 0, sizeof backend.polled_accel);
         if (backend.source == SRC_PAD) select_motion(SRC_NONE);
     }
     pthread_mutex_unlock(&g_lock);
@@ -533,14 +593,24 @@ static void fuse_gyro(const double raw[3], double dt) {
         for (int i = 0; i < 3; i++) g.bias[i] += (g.mean[i] - g.bias[i]) * k;
     }
     double w[3] = {raw[0] - g.bias[0], raw[1] - g.bias[1], raw[2] - g.bias[2]};
+    // (whether it lies on a table or a dock or is in the player's hands, which are never that still for a whole second:
+    // sensors_lying, sensors_moved)
+    g.still_s = only_gravity && sd < 0.006 ? g.still_s + dt : 0;
+    g.lying_s = g.still_s >= 1 ? 0.5 : fmax(0, g.lying_s - dt);
+    for (int i = 0; i < 3; i++) g.turned[i] += (w[i] - g.turned[i] / 2) * dt;
     Mat m;
     quat_mat(g.q, m);
     if (an > 0.75 && an < 1.25) {  // (shaken or swung hard: the accelerometer isn't gravity, no pull)
         double v[3] = {-m[2][0], -m[2][1], -m[2][2]};  // gravity in the controller's axes, as the orientation has it
         double a[3] = {g.acc[0] / an, g.acc[1] / an, g.acc[2] / an};
-        w[0] += KP * (a[1] * v[2] - a[2] * v[1]);
-        w[1] += KP * (a[2] * v[0] - a[0] * v[2]);
-        w[2] += KP * (a[0] * v[1] - a[1] * v[0]);
+        // (Turning fast, the controller swings around the player's wrists: the accelerometer reads that swing with
+        // gravity and still about 1 G, the tilt followed it, and a level turn took the aim up or down, #1646. The
+        // gyroscope alone carries the tilt through the turn; gravity levels it again as it ends.)
+        double rate = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        double kp = KP * fmin(1, fmax(0, (PULL_NONE - rate) / (PULL_NONE - PULL_FULL)));
+        w[0] += kp * (a[1] * v[2] - a[2] * v[1]);
+        w[1] += kp * (a[2] * v[0] - a[0] * v[2]);
+        w[2] += kp * (a[0] * v[1] - a[1] * v[0]);
     }
     g.q = qnorm(qmul(g.q, rotation_step(w, dt)));
     // Each sensor increment is split and scaled here, before a window or game frame can batch turns about several
@@ -551,7 +621,27 @@ static void fuse_gyro(const double raw[3], double dt) {
 }
 
 // Shared fusion entry points: acceleration is gravity in G, gyro rad/s, both in Switch axes.
-static void sensor_accel(const double acc[3]) {
+// Some controllers' accelerometers come at another scale: a Switch Pro Controller over USB read 2.05 G lying still
+// (#1365). Gravity's pull on the tilt and the bias learning both wait for about 1 G (fuse_gyro), so neither ever ran:
+// the gyroscope's bias tilted the orientation unchecked, and over minutes up / down turned into a diagonal, then the
+// other diagonal, as the view's right axis came from that tilt. The accelerometer's strength while the gyroscope is
+// quiet is learnt (acc_rest), and a reading clearly off 1 G there (past 15%) is divided by it; one close to 1 G is
+// kept as it is (most read a few % off).
+static void sensor_accel(const double acc_in[3]) {
+    double acc[3] = {acc_in[0], acc_in[1], acc_in[2]};
+    double raw = sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+    if (raw > 0.3 && raw < 4) {
+        if (!g.acc_rest) g.acc_rest = raw;
+        else if (g.gyro_sd < 0.02) g.acc_rest += (raw - g.acc_rest) * 0.02;  // (still: about gravity alone)
+        if (fabs(g.acc_rest - 1) > 0.15) {
+            static double logged;
+            if (fabs(g.acc_rest - logged) > 0.1) {
+                logged = g.acc_rest;
+                LOG("[motion] the accelerometer reads %.2f G still: taken as 1 G\n", g.acc_rest);
+            }
+            for (int i = 0; i < 3; i++) acc[i] /= g.acc_rest;
+        }
+    }
     memcpy(g.acc, acc, sizeof g.acc);
     hs.accel++;
     double an = sqrt(g.acc[0] * g.acc[0] + g.acc[1] * g.acc[1] + g.acc[2] * g.acc[2]);
@@ -627,11 +717,11 @@ void motion_sensor_event(const SDL_Event *e) {
         if (an < 0.01 || an > 100000 || (backend.acc_time && fresh_ts == backend.acc_ts)) {
             pthread_mutex_unlock(&g_lock); return;
         }
-        backend.acc_time = now, backend.acc_ts = fresh_ts;
+        backend.acc_time = now, backend.acc_ts = now, backend.event_accel_time = now;
         memcpy(backend.acc, d, sizeof backend.acc);
     } else {
         if (backend.gyro_time && fresh_ts == backend.gyro_ts) { pthread_mutex_unlock(&g_lock); return; }
-        backend.gyro_time = now, backend.gyro_ts = fresh_ts;
+        backend.gyro_time = now, backend.gyro_ts = fresh_ts, backend.event_gyro_time = now;
     }
     if (native_first(now) && g_settings.motion_source != MOTION_SOURCE_DSU && g_settings.motion_source != MOTION_SOURCE_OFF) {
         bool changed = backend.source != SRC_PAD;
@@ -809,6 +899,85 @@ void motion_device_sensor_event(const SDL_Event *e) {
     pthread_mutex_unlock(&g_lock);
 }
 
+bool input_pad_focused(void);  // (runtime/hle/input.c) the controller's own focus rule, Controls > Controller in background
+
+// Fallback for a controller whose sensors SDL advertises and enables but never streams sensor events for (the Steam
+// Controller 2026): poll SDL_GetGamepadSensorData and feed the same fusion path motion_sensor_event uses. Each sensor
+// is polled only while its own last accepted sample is stale, so a controller whose events work is left alone and a pad
+// that streamed then went silent (an Alt+Tab or Steam layout switch) is recovered. DSU, the Steam Deck and a Steam
+// Input stand-in keep their sources. A pad we own that stays silent is re-armed off/on, as Longshot does.
+static void poll_pad_sensors(uint64_t now) {
+    static bool env_checked, off_by_env;
+    if (!env_checked) { env_checked = true; const char *e = getenv("SAVAGEWIND_PAD_POLL"); off_by_env = e && !atoi(e); }
+    if (off_by_env) return;
+    if (!backend.enabled || !backend.pad || !input_pad_focused()) return;  // (match the event path: no motion while the window is down)
+    SDL_Gamepad *pad = backend.pad;
+    if (SDL_GetGamepadVendor(pad) == VALVE_VENDOR && SDL_GetGamepadProduct(pad) == DECK_PRODUCT) return;  // (deck_imu owns the Deck)
+    if (g_settings.motion_source == MOTION_SOURCE_OFF || g_settings.motion_source == MOTION_SOURCE_DSU) return;
+    if (backend.source == SRC_DECK || backend.source == SRC_DSU || backend.source == SRC_DEVICE) return;
+#ifdef __linux__
+    if (backend.deck.fresh) return;
+#endif
+    if (backend.dsu_on && (backend.dsu.fresh || (backend.dsu.received && now - backend.dsu.received < DSU_TIMEOUT_NS))) return;
+    if (backend.settle_ns && now < backend.settle_ns) return;  // (let a re-arm settle before trusting samples)
+
+    bool want_gyro = !backend.event_gyro_time || now - backend.event_gyro_time > DSU_TIMEOUT_NS;
+    bool want_accel = !backend.event_accel_time || now - backend.event_accel_time > DSU_TIMEOUT_NS;
+    if (!want_gyro && !want_accel) return;
+
+    float gyro[3], accel[3];
+    bool new_gyro = want_gyro && SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gyro, 3) &&
+                    memcmp(gyro, backend.polled_gyro, sizeof gyro) &&
+                    isfinite(gyro[0]) && isfinite(gyro[1]) && isfinite(gyro[2]);
+    bool new_accel = want_accel && SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, accel, 3) &&
+                     memcmp(accel, backend.polled_accel, sizeof accel);
+    if (new_accel) {
+        double an = (double)accel[0]*accel[0] + (double)accel[1]*accel[1] + (double)accel[2]*accel[2];
+        new_accel = isfinite(accel[0]) && isfinite(accel[1]) && isfinite(accel[2]) && an >= ACCEL_MIN_SQ && an <= ACCEL_MAX_SQ;
+    }
+    if (new_gyro) memcpy(backend.polled_gyro, gyro, sizeof gyro);
+    if (want_accel) memcpy(backend.polled_accel, accel, sizeof accel);  // (cache the read, so a rejected sample is not retried)
+
+    if (!new_gyro && !new_accel) {
+        // (nothing new: re-arm a pad we own, bounded, only once it has been silent past the stall window)
+        bool ours = backend.pad_why == PAD_IN_USE && !input_pad_sensor_only(pad);
+        if (ours && backend.rearm_count < 3 && now >= backend.rearm_time &&
+            (!backend.sample_time || now - backend.sample_time > PAD_POLL_REARM_NS)) {
+            uint32_t pad_id = backend.pad_id;
+            pthread_mutex_unlock(&g_lock);  // (the toggles are device I/O over USB/Bluetooth: don't hold the lock across them)
+            SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, false);
+            SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, false);
+            bool ok = SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) &&
+                      SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+            pthread_mutex_lock(&g_lock);
+            if (backend.pad != pad || backend.pad_id != pad_id) return;  // (the controller changed while unlocked: its newer owner sets the sensors up)
+            backend.rearm_time = now + 3000000000ull;  // (3 s cooldown between attempts)
+            backend.rearm_count++;
+            if (ok) {
+                backend.settle_ns = now + 150000000ull;  // (ignore samples just after a re-arm)
+                LOG("[motion] %s: re-armed the sensors (attempt %d)\n", backend.pad_name, backend.rearm_count);
+            } else {
+                backend.enabled = false;  // (SDL took the sensors off and would not put them back)
+                if (backend.source == SRC_PAD) select_motion(SRC_NONE);
+                LOG("[motion] %s: sensors would not re-enable, giving up until the controller changes\n", backend.pad_name);
+            }
+        }
+        return;
+    }
+    backend.sample_time = now, backend.rearm_count = 0;
+    if (new_accel) { backend.acc_time = now; memcpy(backend.acc, accel, sizeof backend.acc); }
+    if (new_gyro) backend.gyro_time = now;  // (data freshness for arbitration; the event path owns *_ts and g.last_gyro)
+    if (native_first(now)) {
+        bool changed = backend.source != SRC_PAD;
+        select_motion(SRC_PAD);
+        if (changed) { const float *a = backend.acc; double acc[3] = {-a[0] / SDL_STANDARD_GRAVITY, a[2] / SDL_STANDARD_GRAVITY, -a[1] / SDL_STANDARD_GRAVITY}; sensor_accel(acc); }
+    }
+    if (backend.source == SRC_PAD) {
+        if (new_accel) { double acc[3] = {-accel[0] / SDL_STANDARD_GRAVITY, accel[2] / SDL_STANDARD_GRAVITY, -accel[1] / SDL_STANDARD_GRAVITY}; sensor_accel(acc); }
+        if (new_gyro && g.started) { double raw[3] = {gyro[0], -gyro[2], gyro[1]}; sensor_gyro(raw, now); }
+    }
+}
+
 void motion_poll(void) {
     static bool initialized, dsu_force;
 #ifdef __linux__
@@ -874,7 +1043,30 @@ void motion_poll(void) {
     }
     if (backend.source == SRC_DEVICE && !dev_fresh) select_motion(SRC_NONE);
     if (off && backend.source != SRC_NONE) select_motion(SRC_NONE);
+    poll_pad_sensors(now);  // (Steam Controller 2026: after DSU/Deck/device, so it never double-feeds or flips the source under them)
     pthread_mutex_unlock(&g_lock);
+}
+
+// The virtual controller against the real one's sensors at a shrine apparatus (under g_lock). The sensors drive it while
+// the controller is in the player's hands. Something else takes over only when it is used: the mouse, the gyro keys, or
+// the sticks of a controller lying still (a handheld on its dock: they are the only way to solve it). Tilting the real
+// controller gives it back. (Any stick pushed past half way took over until R3 or the end of the apparatus, and the
+// gyroscope of a DualSense in the player's hands looked dead: #1685.)
+static bool virtual_posed(void) { return g.keyboard.active || g.tilt_pitch || g.tilt_roll || g.tilt_yaw; }
+static bool sensors_lying(void) { return g.lying_s > 0; }
+static bool sensors_moved(void) {  // (about 10 degrees within two seconds: picked up or tilted, not a knock on the table)
+    return sqrt(g.turned[0] * g.turned[0] + g.turned[1] * g.turned[1] + g.turned[2] * g.turned[2]) > 10 * PI / 180;
+}
+static void virtual_used(int by) {
+    if (by != BY_STICKS) memset(g.turned, 0, sizeof g.turned);  // (what it turned before or during that doesn't count)
+    g.by = by, g.used_ns = plat_now_ns();
+}
+static bool virtual_busy(void) {  // (the mouse or the keys are being used now)
+    return g.tilt_held || g.key_pitch || g.key_roll || g.key_yaw || plat_now_ns() - g.used_ns < 500000000ull;
+}
+static void virtual_drop(void) {
+    memset(&g.keyboard, 0, sizeof g.keyboard);
+    g.tilt_pitch = g.tilt_roll = g.tilt_yaw = 0;
 }
 
 void motion_tilt_held(bool held) {
@@ -886,14 +1078,17 @@ void motion_tilt_held(bool held) {
 // Mouse forward tilts the controller's front down, mouse right its right side down (as a tilt maze leans)
 void motion_mouse(float dx, float dy) {
     pthread_mutex_lock(&g_lock);
-    if (g.tilt_held && isfinite(dx) && isfinite(dy)) g.tilt_pitch += dy * TILT_PER_PIXEL, g.tilt_roll += dx * TILT_PER_PIXEL;
+    if (g.tilt_held && isfinite(dx) && isfinite(dy)) {
+        g.tilt_pitch += dy * TILT_PER_PIXEL, g.tilt_roll += dx * TILT_PER_PIXEL;
+        virtual_used(BY_MOUSE);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
 // The tilt key and the mouse wheel: the third axis, six degrees per wheel step
 void motion_mouse_yaw(float steps) {
     pthread_mutex_lock(&g_lock);
-    if (g.tilt_held && isfinite(steps)) g.tilt_yaw += steps * 6 * PI / 180;
+    if (g.tilt_held && isfinite(steps)) g.tilt_yaw += steps * 6 * PI / 180, virtual_used(BY_MOUSE);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -905,13 +1100,13 @@ void motion_script(float pitch_deg, float roll_deg, float pitch_speed, float yaw
 }
 
 static void virtual_recenter(void) {  // (under g_lock)
-    memset(&g.keyboard, 0, sizeof g.keyboard);
-    g.tilt_pitch = g.tilt_roll = g.tilt_yaw = 0;
+    virtual_drop();
     g.recenter = true;
 }
 
 void motion_keyboard(int pitch, int roll, int yaw, bool reset) {
     pthread_mutex_lock(&g_lock);
+    if (pitch || roll || yaw || g.key_pitch || g.key_roll || g.key_yaw) virtual_used(BY_KEYS);
     g.key_pitch = pitch, g.key_roll = roll, g.key_yaw = yaw;
     if (reset) virtual_recenter();
     pthread_mutex_unlock(&g_lock);
@@ -984,29 +1179,40 @@ void motion_gizmo_arcball(float w, float x, float y, float z) {
     if (length < 1e-8) return;
     pthread_mutex_lock(&g_lock);
     virtual_turn((Quat){w / length, x / length, y / length, z / length});
+    virtual_used(BY_DRAG);
     pthread_mutex_unlock(&g_lock);
 }
 
 // The sticks at a shrine apparatus (runtime/hle/input.c): the right stick turns the table (its X) and tilts it
 // front / back (its Y), the left stick banks it (X) and tilts it front / back too (Y); 100 degrees per second at full
-// tilt, times the motion sensitivity; the inversion options flip them. reset: recenter. With a gyroscope they take over
-// once pushed past half way (a gyroscope lying still, a handheld's on its dock, left no way to solve it), until the
-// recenter or the end of the apparatus gives it back.
+// tilt, times Controls > Shrine stick tilt speed; Invert shrine stick tilt flips them (their own options, not motion
+// aiming's: #1383). reset: recenter. With a gyroscope they take over
+// only while it lies still (a handheld on its dock, left no way to solve it) and once pushed past half way, until it is
+// tilted, the recenter or the end of the apparatus. In the player's hands they leave it to the gyroscope, and pushed
+// past half way they take it back from the mouse or the keys.
 void motion_dualstick(float lx, float ly, float rx, float ry, double dt, bool reset) {
     if (!isfinite(lx) || !isfinite(ly) || !isfinite(rx) || !isfinite(ry)) return;
     pthread_mutex_lock(&g_lock);
-    if (!reset && g.sensors && !g.keyboard.active && !g.tilt_pitch && !g.tilt_roll && !g.tilt_yaw &&
-        fmax(fmax(fabs(lx), fabs(ly)), fmax(fabs(rx), fabs(ry))) < 0.5) {
-        pthread_mutex_unlock(&g_lock);
-        return;
+    if (!reset && g.sensors && g.started && !(virtual_posed() && g.by == BY_STICKS)) {
+        bool pushed = fmax(fmax(fabs(lx), fabs(ly)), fmax(fabs(rx), fabs(ry))) >= 0.5;
+        if (!pushed || !sensors_lying()) {
+            if (pushed && !virtual_busy()) virtual_drop();
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
     }
     if (reset) virtual_recenter();
     else if (isfinite(dt) && dt > 0) {
-        double k = 100 * PI / 180 * (dt > 0.25 ? 0.25 : dt) * sens();
-        double p = (ry + ly) * k * (g_settings.motion_invert & MOTION_INVERT_UD ? -1 : 1), r = lx * k;
-        double y = -rx * k * (g_settings.motion_invert & MOTION_INVERT_LR ? -1 : 1);
+        float ks = g_settings.shrine_stick_sens;
+        double k = 100 * PI / 180 * (dt > 0.25 ? 0.25 : dt) * (ks >= 0.1f && ks <= 10 ? ks : 1);
+        int inv = g_settings.shrine_stick_invert;
+        double p = (ry + ly) * k * (inv & MOTION_INVERT_UD ? -1 : 1), r = lx * k * (inv & MOTION_INVERT_LR ? -1 : 1);
+        double y = -rx * k * (inv & MOTION_INVERT_LR ? -1 : 1);
         double n = sqrt(p * p + r * r + y * y);
-        if (n > 1e-9) virtual_turn((Quat){cos(n / 2), p * sin(n / 2) / n, r * sin(n / 2) / n, y * sin(n / 2) / n});
+        if (n > 1e-9) {
+            virtual_turn((Quat){cos(n / 2), p * sin(n / 2) / n, r * sin(n / 2) / n, y * sin(n / 2) / n});
+            virtual_used(BY_STICKS);
+        }
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -1041,13 +1247,35 @@ static int source(double dt, Mat m) {
         if (fabs(g.tilt_pitch) < 1e-4 && fabs(g.tilt_roll) < 1e-4 && fabs(g.tilt_yaw) < 1e-4)
             g.tilt_pitch = g.tilt_roll = g.tilt_yaw = 0;
     }
+    // (the real controller tilted again: it is the one in use)
+    if (g.sensors && g.started && pc_gyro_keyboard_active() && virtual_posed() && sensors_moved() &&
+        (g.by == BY_STICKS || !virtual_busy()))
+        virtual_drop();
     s.sc_yaw += g.sc_yaw_speed * dt;
     s.sc_pitch += g.sc_pitch_speed * dt;
     if (s.sc_pitch > PITCH_MAX) s.sc_pitch = PITCH_MAX;
     if (s.sc_pitch < -PITCH_MAX) s.sc_pitch = -PITCH_MAX;
     bool virt = g.keyboard.active || g.tilt_held || g.tilt_pitch || g.tilt_roll || g.tilt_yaw || g.sc_pitch || g.sc_roll ||
                 s.sc_yaw || s.sc_pitch;
-    if (g.sensors && g.started && !virt) {
+    // In VR the head and hands aim: a controller's gyroscope (a gamepad next to the headset, DSU, a handheld's own)
+    // turned the game's aiming camera, and the view built from it swung with the gyroscope while a bow was drawn
+    // (8 degrees each way, fake_dsu.py, 2026-12-18). Only a shrine apparatus still takes it (its tilt is not the view).
+    // SAVAGEWIND_VR_GYRO_AIM=1: as before
+    bool vr_no_aim = false;
+#ifdef SW_VR
+    {
+        extern bool vr_paces(void);
+        static int aim = -1;
+        if (aim < 0) aim = getenv("SAVAGEWIND_VR_GYRO_AIM") && *getenv("SAVAGEWIND_VR_GYRO_AIM") == '1';
+        vr_no_aim = !aim && vr_paces() && !pc_gyro_keyboard_active();
+        static bool said;
+        if (vr_no_aim && g.sensors && !said) {
+            said = true;
+            LOG("[motion] VR: the controller's gyroscope does not aim (the head and hands do); a shrine apparatus still takes it\n");
+        }
+    }
+#endif
+    if (g.sensors && g.started && !virt && !vr_no_aim) {
         // (a shrine apparatus: the controller as it is held, no sensitivity or lean; a change of source for the game)
         bool apparatus = pc_gyro_keyboard_active();
         quat_mat(apparatus ? g.q : g.aim_q, m);
@@ -1058,6 +1286,20 @@ static int source(double dt, Mat m) {
     return 0;
 }
 
+// Mirrored world (Gameplay page): the scene is flipped left to right (runtime/nvn/vulkan/exec.c scene_post), so the
+// game gets the controller's mirror image, the reflection X -> -X on both the world's and the controller's axes: a
+// turn about Z (left / right) or Y (leaning) goes the other way, one about X (up / down) stays. So the direction's
+// entries that pair X with Y or Z change sign, as does the acceleration's X (a vector) and the angular velocity's and
+// angle's Y and Z (turns, which a reflection flips as a whole besides). Every source alike: the sensors at a shrine
+// apparatus and in motion aiming, the virtual controller (mouse, gyro keys, drag, sticks), a script.
+static void mirror(SixAxisState *st) {
+    static const float sx[3] = {-1, 1, 1};
+    st->acc[0] = -st->acc[0];
+    for (int i = 1; i < 3; i++) st->gyro[i] = -st->gyro[i], st->angle[i] = -st->angle[i];
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 3; k++) st->dir[i][k] *= sx[i] * sx[k];
+}
+
 static void fill(SixAxisState *st, Mat m, const double gyro[3], const double lin[3]) {
     for (int i = 0; i < 3; i++) {
         st->acc[i] = (float)(-m[2][i] + lin[i]);
@@ -1065,6 +1307,7 @@ static void fill(SixAxisState *st, Mat m, const double gyro[3], const double lin
         st->angle[i] = (float)s.angle[i];
         for (int k = 0; k < 3; k++) st->dir[i][k] = (float)m[k][i];
     }
+    if (rt_mirror()) mirror(st);
     // (an identity direction means "no data" to the game: lying exactly flat and facing ahead, turn it a hair)
     static const float id[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     if (!memcmp(st->dir, id, sizeof id)) st->dir[0][1] = 1e-6f, st->dir[1][0] = -1e-6f;
@@ -1155,9 +1398,11 @@ static void update(uint64_t now) {
     int kind = source(dt, src);
     if (kind != s.src && hs.notes < 64) {  // (what the motion comes from now, and why)
         hs.notes++;
+        static const char *const virtual_by[] = {"the mouse (tilt key)", "the mouse (shrine drag)", "the sticks", "the gyro keys"};
         LOG("[motion] the game's motion now comes from %s\n",
             kind                                                ? "the controller's sensors"
             : g.tilt_held                                       ? "the mouse (tilt key held)"
+            : virtual_posed() && pc_gyro_keyboard_active()      ? virtual_by[g.by]
             : g.tilt_pitch || g.tilt_roll                       ? "the mouse tilt, levelling"
             : g.sc_pitch || g.sc_roll || s.sc_yaw || s.sc_pitch ? "a script"
             : !g.sensors                                        ? "nothing: no controller sensors (lying still)"

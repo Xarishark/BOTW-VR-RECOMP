@@ -16,6 +16,8 @@
 #include "../ipc.h"
 #include "../prof.h"
 #include "../shrine_sensor.h"
+#include "../music_volume.h"
+#include "../nvn/output_scale.h"  // (rt_mirror: Mirrored world, off in VR)
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -1262,7 +1264,17 @@ static void sdk_take_sink(SdkRen *r, uint64_t list) {
             for (uint32_t s = 0; s < n; s++) {
                 float v[6] = {0};
                 for (uint32_t k = 0; k < inputs; k++) v[k] = ch[k] ? (float)ch[k][s] * (1.0f / 32768.0f) : 0.0f;
-                audio_mix_sample(&r->mix3d, v, inputs, mode, r->out + s * out_ch);
+                float *in = v;
+                float m[6];
+                if (rt_mirror() && inputs >= 2) {
+                    memcpy(m, v, sizeof(float) * inputs);
+                    float t = m[0]; m[0] = m[1]; m[1] = t;
+                    if (inputs >= 6) {
+                        t = m[4]; m[4] = m[5]; m[5] = t;
+                    }
+                    in = m;
+                }
+                audio_mix_sample(&r->mix3d, in, inputs, mode, r->out + s * out_ch);
             }
             r->out_n = n;
             return;
@@ -1314,7 +1326,7 @@ static void sdk_sensor_volume(uint64_t list) {
 static void sdk_process(Cpu *c) {
     uint64_t list = *(const uint64_t *)(uintptr_t)c->x[0], lr = c->x[30];
     sdk_sensor_volume(list);
-    g_sdk_process(c);
+    GUEST_CALL(g_sdk_process, c);
     c->x[30] = lr;
     sdk_take_sink(&g_sdkren, list);
 }
@@ -1524,6 +1536,69 @@ HLE_FUNC("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", hle_audr
         c->x[1] = x1;
     }
     SDK_AUDIO_CALL("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE");
+}
+
+// ------------------------------------------------------------------ music volume (runtime/music_volume.c)
+// The game's own voice calls, on either renderer: a voice acquired with a music coefficient table (its AdpcmParameter,
+// the 16 coefficients) is music, and the volume the game sets on it carries the music_volume setting's gain. Nothing
+// else of the voice or its samples changes.
+#define SDK_SAMPLE_ADPCM 6
+static void music_acquired(Cpu *c, uint64_t voice, uint32_t fmt, uint64_t param, uint64_t psize) {
+    if (!(c->x[0] & 0xff)) return;   // (not acquired)
+    int adpcm = fmt == SDK_SAMPLE_ADPCM && psize >= 32 && in_guest(param, 32);
+    music_voice_set(voice, adpcm ? (const int16_t *)(uintptr_t)param : NULL);
+}
+
+// AcquireVoiceSlot(config, voice, rate, channels, format, priority, parameter, size[, options])
+HLE_FUNC("_ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvm",
+         hle_acquire_voice) {
+    uint64_t voice = c->x[1], param = c->x[6], psize = c->x[7];
+    uint32_t fmt = (uint32_t)c->x[4];
+    SDK_AUDIO_CALL("_ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvm");
+    music_acquired(c, voice, fmt, param, psize);
+}
+
+HLE_FUNC("_ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvmPKNS3_15BehaviorOptionsE",
+         hle_acquire_voice_opt) {
+    uint64_t voice = c->x[1], param = c->x[6], psize = c->x[7];
+    uint32_t fmt = (uint32_t)c->x[4];
+    SDK_AUDIO_CALL("_ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvmPKNS3_15BehaviorOptionsE");
+    music_acquired(c, voice, fmt, param, psize);
+}
+
+HLE_FUNC("_ZN2nn5audio16ReleaseVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeE", hle_release_voice) {
+    uint64_t voice = c->x[1];
+    SDK_AUDIO_CALL("_ZN2nn5audio16ReleaseVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeE");
+    music_voice_drop(voice);
+}
+
+// SetVoiceVolume(voice, volume in s0)
+HLE_FUNC("_ZN2nn5audio14SetVoiceVolumeEPNS0_9VoiceTypeEf", hle_set_voice_volume) {
+    float asked, out;
+    memcpy(&asked, &c->v[0], 4);
+    if (music_voice_volume(c->x[0], asked, &out)) memcpy(&c->v[0], &out, 4);
+    SDK_AUDIO_CALL("_ZN2nn5audio14SetVoiceVolumeEPNS0_9VoiceTypeEf");
+}
+
+// Before the game's renderer update: music voices whose volume no longer carries the setting's gain (the setting
+// moved, a voice was acquired, or its table was noted after it) get it, through the game's own SetVoiceVolume.
+HLE_FUNC("_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE",
+         hle_request_update) {
+    uint64_t voice[256];
+    float vol[256];
+    int n = music_voice_changed(voice, vol, 256);
+    if (n) {
+        static uint64_t set;
+        if (!set) set = guest_sym("_ZN2nn5audio14SetVoiceVolumeEPNS0_9VoiceTypeEf");
+        Cpu saved = *c;
+        for (int i = 0; i < n && set; i++) {
+            c->x[0] = voice[i];
+            memcpy(&c->v[0], &vol[i], 4);
+            guest_call(c, set);
+        }
+        *c = saved;
+    }
+    SDK_AUDIO_CALL("_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE");
 }
 
 // ------------------------------------------------------------------ audout (buffers released in real time)

@@ -11,6 +11,7 @@ uint64_t quick_drop_action_filter_buttons(uint64_t b) { return b; }
 #include "test_pointer_disabled.h"
 bool settings_steam_deck(void) { return false; }
 Settings g_settings;
+bool rt_mirror(void) { return g_settings.mirrored_world; }  // (output_scale.c: Mirrored world as set; VR builds turn it off)
 static int pitch,roll,yaw;static bool center,captured,paused,apparatus;
 void motion_keyboard(int p,int r,int y,bool c){pitch=p;roll=r;yaw=y;center=c;}
 void motion_tilt_held(bool h){(void)h;}
@@ -20,6 +21,8 @@ uint64_t plat_now_ns(void){return 1000000000;}
 void plat_accessibility_shortcuts(bool allow) { (void)allow; }
 #include "game_sites.h"
 GameSites g_site;  // (no game: runtime/hle/bindings.c finds no HUD prompt)
+const char *g_game_version;  // (no game: bow_drawn is false)
+uint64_t g_heap_max;
 Cpu *kernel_current_cpu(void){abort();}
 void vibration_update(SDL_Gamepad *p,bool f){(void)p;(void)f;abort();}
 void vibration_pad_closed(SDL_Gamepad *p){(void)p;}
@@ -49,6 +52,7 @@ void control_fly_wheel(float n){(void)n;abort();}
 bool freecam_active(void) { return false; }
 void freecam_toggle(void) { abort(); }
 void freecam_key(int scancode, bool down) { (void)scancode; (void)down; abort(); }
+void freecam_pad_buttons(uint32_t buttons) { (void)buttons; }  // (camera path keys: off with the free camera)
 void freecam_mouse(float dx, float dy) { (void)dx; (void)dy; abort(); }
 void freecam_pad(float lx, float ly, float rx, float ry, float up, float down, bool fast, bool slow) {
     (void)lx; (void)ly; (void)rx; (void)ry; (void)up; (void)down; (void)fast; (void)slow;
@@ -87,3 +91,8 @@ int main(void){
 
 void photo_pad(uint32_t buttons) { (void)buttons; }
 uint64_t quick_replace_buttons(uint64_t b) { return b; }
+void tilinkbeats_input(uint64_t *b, int32_t *rx, int32_t *ry, bool p, uint64_t r, uint64_t l, uint64_t rt) { (void)b, (void)rx, (void)ry, (void)p, (void)r, (void)l, (void)rt; }
+bool tilinkbeats_wheel(float notches) { (void)notches; return false; }
+bool tilinkbeats_key(int key) { (void)key; return false; }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}

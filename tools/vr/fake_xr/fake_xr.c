@@ -42,6 +42,7 @@ typedef struct {
 
 typedef struct {
     float ipd;
+    long long hand_drift;   // FAKE_XR_HAND_DRIFT=<ns>: each hand location since the last xrWaitFrame that much later
     int hz;
     FILE *log;
     script_line *lines;
@@ -66,6 +67,7 @@ typedef struct session session;
 typedef struct {
     uint32_t magic;
     bool headless, vulkan, composition_depth;  // the extensions the app enabled
+    bool bd_controllers, cosmos_controllers;   // ... XR_BD_controller_interaction, XR_HTC_vive_cosmos_controller_interaction
     bool vk_requirements;   // xrGetVulkanGraphicsRequirements2KHR was called
     VkInstance vk_inst;     // what xrCreateVulkanInstanceKHR / ...Device2KHR / ...DeviceKHR made or chose
     PFN_vkGetInstanceProcAddr vk_gipa;
@@ -97,6 +99,7 @@ struct session {
     vr_pose head;           // VIEW in STAGE space
     struct fxvk *vk;        // the graphics binding (fake_xr_vk.inc), NULL headless
     bool attached;          // action sets attached (fake_xr_actions.inc)
+    long long hand_locates; // hand locations since the last xrWaitFrame (FAKE_XR_HAND_DRIFT)
 };
 
 typedef struct {
@@ -250,14 +253,21 @@ static space *get_space(XrSpace h) {
     } while (0)
 
 // ---- instance ----
+// (the controllers' extensions, as SteamVR offers them: their profiles are refused unless enabled. FAKE_XR_CONTROLLER_EXTS=0:
+// not offered, as a runtime without them)
 static const char *const extensions[] = {XR_MND_HEADLESS_EXTENSION_NAME, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
-                                         XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME};
-#define EXTENSION_COUNT (sizeof extensions / sizeof *extensions)
+                                         XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, "XR_BD_controller_interaction",
+                                         "XR_HTC_vive_cosmos_controller_interaction"};
+static uint32_t extension_count(void) {
+    const char *v = getenv("FAKE_XR_CONTROLLER_EXTS");
+    return v && *v == '0' ? 3 : (uint32_t)(sizeof extensions / sizeof *extensions);
+}
+#define EXTENSION_COUNT extension_count()
 
 static XrResult XRAPI_CALL fx_EnumerateInstanceExtensionProperties(const char *layer, uint32_t cap, uint32_t *count,
                                                                     XrExtensionProperties *props) {
     if (layer && *layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    XrExtensionProperties items[EXTENSION_COUNT];
+    XrExtensionProperties items[sizeof extensions / sizeof *extensions];
     for (uint32_t i = 0; i < EXTENSION_COUNT; i++) {
         items[i] = (XrExtensionProperties){XR_TYPE_EXTENSION_PROPERTIES};
         snprintf(items[i].extensionName, sizeof items[i].extensionName, "%s", extensions[i]);
@@ -275,7 +285,7 @@ static XrResult XRAPI_CALL fx_CreateInstance(const XrInstanceCreateInfo *ci, XrI
     if (XR_VERSION_MAJOR(ci->applicationInfo.apiVersion) != 1) return XR_ERROR_API_VERSION_UNSUPPORTED;
     if (!ci->applicationInfo.applicationName[0]) return XR_ERROR_NAME_INVALID;
     if (ci->enabledApiLayerCount) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    bool headless = false, vulkan = false, composition_depth = false;
+    bool headless = false, vulkan = false, composition_depth = false, bd = false, cosmos = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         bool known = false;
         for (uint32_t k = 0; k < EXTENSION_COUNT; k++)
@@ -284,6 +294,8 @@ static XrResult XRAPI_CALL fx_CreateInstance(const XrInstanceCreateInfo *ci, XrI
         if (!strcmp(ci->enabledExtensionNames[i], XR_MND_HEADLESS_EXTENSION_NAME)) headless = true;
         if (!strcmp(ci->enabledExtensionNames[i], XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vulkan = true;
         if (!strcmp(ci->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) composition_depth = true;
+        if (!strcmp(ci->enabledExtensionNames[i], "XR_BD_controller_interaction")) bd = true;
+        if (!strcmp(ci->enabledExtensionNames[i], "XR_HTC_vive_cosmos_controller_interaction")) cosmos = true;
     }
     instance *in = calloc(1, sizeof *in);
     in->magic = MAGIC_INSTANCE;
@@ -291,10 +303,15 @@ static XrResult XRAPI_CALL fx_CreateInstance(const XrInstanceCreateInfo *ci, XrI
     in->headless = headless;
     in->vulkan = vulkan;
     in->composition_depth = composition_depth;
+    in->bd_controllers = bd, in->cosmos_controllers = cosmos;
     in->cfg.ipd = FAKE_XR_DEFAULT_IPD;
     in->cfg.hz = FAKE_XR_DEFAULT_HZ;
     const char *v;
     if ((v = getenv("FAKE_XR_IPD")) && atof(v) >= 0) in->cfg.ipd = (float)atof(v);
+    // (a real runtime's prediction for one display time moves on as new tracking comes: a hand located again later in
+    // the frame is somewhere else when it moves. This one gives each hand location since the last xrWaitFrame that many
+    // nanoseconds more; 0, the default: the same pose for the same time every time)
+    if ((v = getenv("FAKE_XR_HAND_DRIFT")) && atoll(v) > 0) in->cfg.hand_drift = atoll(v);
     if ((v = getenv("FAKE_XR_HZ")) && atoi(v) > 0) in->cfg.hz = atoi(v);
     if ((v = getenv("FAKE_XR_LOG")) && *v) in->cfg.log = fopen(v, "w");
     if ((v = getenv("FAKE_XR_CAPTURE")) && *v) {
@@ -661,9 +678,15 @@ static void live_poll(session *s) {
         else logf_(s->inst, "live: can't read '%s'\n", line);
     }
     free(buf);
-    char ack[1100];
+    // (written aside and renamed over: a test reading it mid-write on the HDD's filesystem got its bytes as zeros,
+    // mv-layers 2026-12-18)
+    char ack[1100], tmp[1110];
     snprintf(ack, sizeof ack, "%s.ack", c->live_path);
-    if ((f = fopen(ack, "w"))) fprintf(f, "%ld %llu\n", seq, (unsigned long long)s->frame), fclose(f);
+    snprintf(tmp, sizeof tmp, "%s.tmp", ack);
+    if ((f = fopen(tmp, "w"))) {
+        fprintf(f, "%ld %llu\n", seq, (unsigned long long)s->frame), fclose(f);
+        if (rename(tmp, ack) && (remove(ack), rename(tmp, ack))) remove(tmp);   // (Windows: not over a file)
+    }
     logf_(s->inst, "live seq %ld applied frame %llu\n", seq, (unsigned long long)s->frame);
 }
 
@@ -674,6 +697,7 @@ static XrResult XRAPI_CALL fx_WaitFrame(XrSession h, const XrFrameWaitInfo *wi, 
         return XR_ERROR_VALIDATION_FAILURE;
     if (s->lost) return XR_ERROR_SESSION_LOST;
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
+    s->hand_locates = 0;
     XrTime display = BASE_TIME + (XrTime)(s->frame + 1) * period_ns(s);
     if (!s->frame) s->first_time = display;
     s->frame++;
@@ -908,6 +932,7 @@ static XrResult XRAPI_CALL fx_LocateSpace(XrSpace h, XrSpace base, XrTime t, XrS
     if (!sp || !bs) return XR_ERROR_HANDLE_INVALID;
     if (!loc || loc->type != XR_TYPE_SPACE_LOCATION) return XR_ERROR_VALIDATION_FAILURE;
     if (t <= 0) return XR_ERROR_TIME_INVALID;
+    if (sp->hand && sp->s && sp->s->inst->cfg.hand_drift) t += sp->s->inst->cfg.hand_drift * ++sp->s->hand_locates;
     vr_pose now = vr_pose_mul(vr_pose_inverse(space_at(bs, t)), space_at(sp, t));
     loc->pose = to_xr(now);
     loc->locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
@@ -967,6 +992,9 @@ static XrResult XRAPI_CALL fx_LocateViews(XrSession h, const XrViewLocateInfo *l
         views[eye].pose = to_xr(vr_pose_mul(base_inv, vr_pose_mul(head, offset)));
         views[eye].fov.angleLeft = eye ? -FAKE_XR_FOV_RIGHT : FAKE_XR_FOV_LEFT;
         views[eye].fov.angleRight = eye ? -FAKE_XR_FOV_LEFT : FAKE_XR_FOV_RIGHT;
+        static int sym = -1;   // (FAKE_XR_FOV_SYM=1: both eyes the same symmetric field; with FAKE_XR_IPD=0, one camera)
+        if (sym < 0) sym = getenv("FAKE_XR_FOV_SYM") && *getenv("FAKE_XR_FOV_SYM") == '1';
+        if (sym) views[eye].fov.angleLeft = FAKE_XR_FOV_LEFT, views[eye].fov.angleRight = -FAKE_XR_FOV_LEFT;
         views[eye].fov.angleUp = FAKE_XR_FOV_UP;
         views[eye].fov.angleDown = FAKE_XR_FOV_DOWN;
     }

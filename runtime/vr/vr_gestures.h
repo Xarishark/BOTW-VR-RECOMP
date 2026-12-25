@@ -21,7 +21,7 @@
 //   right trigger   use what is in hand: the melee weapon attacks (Y), the bow draws (ZR), a rune is used (A); over
 //                   the right shoulder with a weapon out, held: throw (R, let go to throw)
 //   right A         grab / interact (A); held 0.4 s: run (B);         right B   jump (X)
-//                   climbing or gliding: let go (B); riding: A, the grips A / B (spur / brake)
+//                   climbing or gliding: let go (B; the Quest layout: A stays A, its B lets go); riding: A, the grips A / B (spur / brake)
 //   riding, an empty hand patting low ahead (the horse's neck): pet the horse (L)
 //   right stick     camera; its click: a tap the inventory (+), held the scope (R stick)
 //   left trigger    lock on / shield (ZL)                              left Y    a tap the rune (L), held its menu
@@ -153,6 +153,8 @@ typedef struct {
     bool seated;                // the player sits: the hips' slots further forward
     bool climbing;              // Link climbs a wall or glides (the player's movement flags)
     bool riding;                // Link is on a horse
+    bool seal;                  // Link rides a sand seal on his shield (BetterVR counts it as riding for the grab: the
+                                // grip's A would make him jump; the horse's spur, brake, pat and soothing are not for it)
     bool quest;                 // the Quest layout (above)
     bool quick_ui;              // the game's quick selector is open (including the rune menu)
     bool trigger_menus;         // ... its triggers held open the hands' quick menus (off: BetterVR's triggers, the menus
@@ -270,7 +272,7 @@ static inline uint64_t vr_gestures(vr_gesture_state *s, const vr_gesture_in *in)
             // (not with a rune out: the grip steers Magnesis, and A would let go of what it holds - BetterVR 1.0.1)
             if (!whistle && !slotted && s->grip_slot[h] != VR_SLOT_ARROWGRIP && slot[h] != VR_SLOT_MOUTH &&
                 slot[h] != VR_SLOT_RWAIST && slot[h] != VR_SLOT_LWAIST && !in->no_grab[h] && s->held != VR_HELD_RUNE &&
-                !in->riding)
+                !in->riding && !in->seal)
                 vr_g_tap(s, VRB_A, now);   // grab / interact
         }
         // a short press over a slot (let go before the quick menu): its item out, or put away when it is out
@@ -464,7 +466,9 @@ static inline uint64_t vr_gestures(vr_gesture_state *s, const vr_gesture_in *in)
     // while held); riding it is the game's A while held (spur, interact), the right grip away from the slots A too and
     // the left one B (brake): BetterVR 1.0.1
     if (in->a && !s->a_was) s->a_down = now;
-    if (in->climbing) {
+    // (BetterVR's scheme only: the Quest layout's A stays A while climbing - its B lets go - so an apple or a prompt
+    // reached from a wall is taken; as B the "A Take" prompt dropped Link off the tree, 2026-11-26)
+    if (in->climbing && !in->quest) {
         if (in->a) b |= 1ull << VRB_B;
     } else if (in->riding) {
         if (in->a) b |= 1ull << VRB_A;

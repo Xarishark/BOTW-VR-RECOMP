@@ -12,12 +12,12 @@ Switch.
 [Releases](https://github.com/guideahon/BOTW-VR-RECOMP/releases) has ready builds with no game code inside (it is built
 on your PC from your own files the first time, as Savage Wind does):
 
-- **Windows**: `BOTW-VR-<version>-Windows.zip`. Extract it to a folder you can write to, start
+- **Windows**: `BOTW-VR-Recomp-<version>-Windows.zip`. Extract it to a folder you can write to, start
   `Savage Wind VR.exe`, pick your extracted game (`exefs/` and `romfs/`, step 2 below) and let it set up. Every game
   executable in this VR package starts in VR by default (`SAVAGEWIND_VR=0` starts flat).
-- **Linux PC** (x86-64): `BOTW-VR-<version>-Linux-x86_64.AppImage`. `chmod +x` it and run it; it starts in VR
+- **Linux PC** (x86-64): `BOTW-VR-Recomp-<version>-x86_64.AppImage`. `chmod +x` it and run it; it starts in VR
   (`SAVAGEWIND_VR=0` to play flat). Needs an OpenXR runtime: SteamVR, Monado or WiVRn ([docs/linux.md](../linux.md)).
-- **Steam Frame** (Linux ARM64, experimental): `BOTW-VR-<version>-Linux-SteamFrame-aarch64.AppImage`.
+- **Steam Frame** (Linux ARM64, experimental): `BOTW-VR-Recomp-<version>-SteamFrame-aarch64.AppImage`.
   `chmod +x` it and run it. Setup and gameplay still need testing on the headset.
 
 Then go to step 5. Building from source is steps 3 and 4.
@@ -106,7 +106,7 @@ make test-vr      # optional: the VR tests, no game or headset needed
    runtime the game runs flat and `savagewind.log` says why (`[vr]` lines).
 
 Suggested on a Quest 3: 72 or 80 Hz in Virtual Desktop, Options > VR > Eye resolution 1440. Options > VR > Rendering
-(also in Savage Wind Configuration) chooses how the eyes are drawn, after a restart: **Automatic** (the default: Stereo for now), **Stereo** (a game frame per eye, the most tested), **Multiview** (with Options > VR > Experimental features on: both eyes in one pass, ~1.5x the frame rate on a fast PC, but experimental - in a headset smoke, part of the ground and an enemy's marker showed in one eye only) or **Mono** (one centred picture for both eyes, no 3D depth: for people who see with one eye, or for speed; never chosen automatically). If something looks wrong between the eyes, try Stereo and report it. Every VR option is on the game's Options > VR page; Options > VR > Controls guide lists the
+(also in Savage Wind Configuration) chooses how the eyes are drawn, after a restart: **Automatic** (the default: Multiview when the graphics driver has it and Video's Upscaler is off, else Stereo), **Stereo** (a game frame per eye, the most compatible; flickering lights can differ between the eyes), **Multiview** (both eyes in one pass from one game frame, ~1.35x Stereo's frame rate) or **Mono** (one centred picture for both eyes, no 3D depth: for people who see with one eye, or for speed; never chosen automatically). If something looks wrong between the eyes, try Stereo and report it. Every VR option is on the game's Options > VR page; Options > VR > Controls guide lists the
 buttons and gestures. What each feature does and how far it is tested: [FEATURES.md](FEATURES.md); the settings in
 detail: [docs/VR.md](../VR.md).
 

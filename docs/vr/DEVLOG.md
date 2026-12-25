@@ -5,6 +5,667 @@
 What was done, how it was tested and what is left, newest first. Settings and tests: [../VR.md](../VR.md); reverse
 engineering: [re-notes.md](re-notes.md); the state of every feature: [FEATURES.md](FEATURES.md).
 
+## 2026-12-18 (Multiview's object motion vectors for TAA; B14 at 90 Hz; a frame of the game's camera after the map; Pico and Cosmos controllers; a gyroscope swinging the view; mods' code patches in VR; a talk on the screen from its start)
+
+- **Multiview had no motion vectors of its own objects**: with Options > VR > Performance off (TAA in the headset),
+  people, animals and Link's body got the camera's motion alone, so whatever moved smeared. Two faults: its passes
+  left the motion target out, and the vectors' history (`mvec.c`) never found the frame before - a multiview frame is
+  two presents and the previous one was looked for one present back, where nothing is drawn (0% of the draws matched;
+  now 99.4%, 11-13% of them drawn with motion).
+- **Now**: each multiview pass draws a two-layer motion target (one layer per eye); the motion programs keep the
+  draw's own multiview key. The history holds the game's constants, the left eye's camera, so the right eye's previous
+  position is the left one's carried to the right eye's clip space: `P_R V_R V_L^-1 P_L^-1` (`vr_sync_eye_clip`), kept
+  in the history slot's first bytes (`mvec_set_eye_clip`) and applied in the motion vertex shader when
+  `gl_ViewIndex == 1`.
+- **New cases `mv-vectors` and `mv-vectors-one-eye`** (`tools/vr/test_vr_mv_vectors.py`): Multiview with Performance
+  off at Kakariko at noon (people walking), looking down at Link's body, and Hateno, three frames each; both layers read
+  back. Now: object vectors on 8-35% of each eye's picture, the eyes' amounts within 0.4% and their vectors 0.0003-0.0014
+  (NDC) apart; with the eyes in one place (`--ipd 0`) the same in both (at most 0.00025). The build without the
+  history fix: 0.000% in every frame (fails).
+- **Tool**: `SAVAGEWIND_VR_MV_VECTORS=<file>` (VR builds): when the file appears, the next frame's two-layer motion
+  target is read after its scene passes into `<file>.txt` (amount written per eye, mean length, how far apart).
+  `SAVAGEWIND_VR_MV_DIFF` is no use for this: its readbacks after every pass leave that frame's draws unmatched, so its
+  vectors are all zero.
+- **Speed** (`bench.py --ab 3`, Multiview at Kakariko): Performance on (the default, SMAA, no vectors) 216.0 against
+  218.2 headset fps before (noise: the paired runs 0.2-2.2 apart); Performance off 180.4 against 192.2 (-6%: the
+  vectors' cost, as Stereo pays it).
+- **The mixed 64x64 passes are not a fault**: the one cube reflection target borrows the per-eye scene depth as its
+  scratch depth; nothing is drawn per eye there.
+- **B14 at a headset's rate**: `test_vr_body_run.py` with `FAKE_XR_HZ=90` passes with the claymore save and with the
+  100% save's own gear (0 unturned frames); new case `body-run-gear-90`.
+- Also run: `test_vr_taa.py --mode multiview` (passes), unit tests 61/61, the flat build.
+- **Closing the map: a frame of the game's own camera in one eye** (Stereo; both eyes in Multiview). The full suite's
+  `eyes-stereo` failed at `after_minus_0` (88% apart: the left eye Link from behind, the right in first person), one
+  run in two. The game sets its camera three times a frame; in the first frame after the map, the map was still up for
+  the first two (left as the game's: third person) and gone by the third (ours), so the frame counted as play and went
+  to the left eye. 5 of 7 closes had such a frame; the test only saw the ones its capture fell on. Now
+  `vr_world_view` goes from the virtual screen back to the world only between frames: a frame begun on the screen
+  stays there (`SAVAGEWIND_VR_WORLD_LATCH=0`: as before). Such a frame, if one is ever sent, is logged ("a frame with
+  the game's camera in it went to the eyes"), and `test_vr_menu_flicker.py` counts them. New case `map-close-stereo`
+  (six map closes): with the latch off 6 such frames and 2 seen apart (fails); with it 0.
+- **Two test faults the suite showed**: `mv-layers` read fake_xr's ack file mid-write (its bytes zeros on the HDD's
+  filesystem): fake_xr now writes it aside and renames it over, and the tests skip an unreadable one. `ride-swim`: the
+  wild horse, mounted at Dueling Peaks, ran into the river while Link calmed it: Link swam off it (flags 410), or it
+  stood in deep water and neither walked nor galloped (0.02 m, 0.21 m). The horse part now goes once more when any of
+  it fails, and each run's output is kept in `build/vr/play_horse.out.txt`.
+- **Pico and Vive Cosmos controllers had no bindings on a runtime that knows them**: their profiles need
+  `XR_BD_controller_interaction` and `XR_HTC_vive_cosmos_controller_interaction`, which the game never enabled; a
+  runtime refuses a profile whose extension is off. The game now enables them when the runtime offers them
+  (`SAVAGEWIND_VR_CONTROLLER_EXTS=0`: not, as before). fake_xr now checks every suggested binding against the spec's
+  paths for nine profiles and refuses an extension's profile without it (`FAKE_XR_CONTROLLER_EXTS=0`: not offered).
+  New case `controllers` (`tools/vr/test_vr_controllers.py`): offered, all nine taken; not offered, the three left out
+  and the rest taken. With the game's side off it fails (three refused). Their buttons are still not driven (C29: P).
+- **The frame the latch holds is not shown either**: on the virtual screen it was the game's own camera for a frame
+  between the map and play (`eyes-mono`'s `after_minus_0`, the suite after the latch: the capture fell on it). The
+  headset now keeps the previous picture for it (`SAVAGEWIND_VR_WORLD_HOLD=0`: shown, to compare).
+- **A controller's gyroscope swung the view while aiming**: with a gamepad, a DSU server or a handheld's own sensors
+  giving motion, the game's motion aiming turned its aiming camera, and VR builds the view from that camera: drawing
+  the bow, the world swung 13-30 degrees back and forth with the gyroscope (new `tools/vr/fake_dsu.py`, a DSU server
+  swinging 120 deg/s every 2 s). In VR the gyroscope no longer aims (`motion.c` `source`: the virtual controller, still,
+  unless at a shrine apparatus, whose tilt is not the view); `SAVAGEWIND_VR_GYRO_AIM=1`: as before. New case `gyro-aim`
+  (`test_vr_gyro_aim.py`): the view moves 0.0 degrees while drawing; with the old behaviour 19.4 (fails).
+- **Checked, nothing to fix**: (1) "Link's heading drifts between `goto`s" (`test_vr_climb.py`): in the open he
+  walks exactly where the head points, 8 `goto`s each in Multiview and Stereo (180.0 +- 0.1 deg); the drift was his
+  walks toward the rock face ending in a climb (flags 0x90) that the next `goto` did not end, the climbing camera
+  turning by itself. (2) The menus' right stick debounce only touches a gamepad's stick: the VR controllers are
+  applied after it. (3) Setup precompiles only the flat variants, so its "skip the pipeline a driver died in" never
+  meets VR's; from a fresh cache made by Setup (49 s) Multiview built 1660 pipelines in play against Mono's 1015 with
+  the same freezes (while loading). (4) The aarch64 VR release installs its own qemu.
+- **A talk showed the eyes' picture until its dialogue box drew**: VR takes a talk to the virtual screen as it starts
+  (before the box's first draw: switching once it draws lost the text and choices, 2026-11-24), but only for event
+  names starting `Npc_`; Kakariko's painter's is `NPC_artist_009`, which went to the screen late, on "a dialogue".
+  Now either case (`SAVAGEWIND_VR_NPC_CASE=0`: as before). New case `talk` (`test_vr_talk.py`, I07): Link walked up
+  to the painter with the thumbstick, the controller's A: the talk's first VR line is the virtual screen, only quad
+  layers (1374x772) while it lasts, A through it (4 presses) and the world back; the old rule fails it. The suite
+  also gets `events` (`test_vr_events.py`, which was not in it): each events mode and one held at 30 fps as Master
+  Kohga's entrance is, on the screen at 30 frames a second (E05). Noted, not a bug yet: the travellers on the road
+  (`Npc_TripMaster_00`, `Npc_Road_002`) walk, so starting their talk is a matter of luck, and one did not end in 60
+  presses of A (likely a question asked again; to look at in the headset).
+- **Mods in VR (STATUS section 3)**: a mod's code patches (SWMM+ turns a `.pchtxt` / `.ips` into
+  `savagewind-code/<mod>/patches.txt`) make the functions they change translated again at start, and VR's changes to
+  the game are hook sites inside the game's functions: new case `mod-code` (`test_vr_mod_code.py`) deploys a mod that
+  rewrites one instruction of the function an arrow is shot in and runs the bow test with it: the function runs from
+  the mod's library and the arrow still flies along the hand (-53 deg, the head at 0). A change on the hook site
+  itself is left out (Savage Wind's stays, as on the console's patches it replaces); without the sites in the
+  rebuilt function (`SAVAGEWIND_CODEMODS_NO_SITES=1`, development) the arrow flies where the head looks and the case
+  fails. File mods: a mod that replaces the language's `Bootup` pack keeps the game's loading tips (logged), the
+  rest of VR draws on top of the game's files. SWMM+'s own case (`swmm`) passes; the issue forms already send
+  mod-only problems to SWMM+.
+
+## 2026-12-17 (Multiview's eyes apart after teleports: the sun's shadow copy per eye, stale camera constants)
+
+- **The 2026-12-15 entry was wrong**: xlate_lean's form 4 (NO_TINT) did not part the eyes; the fault came one boot in
+  six (every bisect step's "pass" was luck). VR builds use every form again (xlate_lean 127).
+- **The cause**: the sun's 448x448 three-layer shadow copy (R16) is sometimes marked as the camera's and made per eye.
+  Upstream's `shadow_twin_layer` then refreshed its depth twin by the game's layer numbers (layer L is 2L + eye in a
+  per-eye image), so the twin kept old cascades: the light shafts, the far land and the sky differed between the eyes
+  (shafts 4-153% apart). The twin's mask is now spread over both eyes' layers, and `cascade_clear_all` leaves per-eye
+  images alone. `SAVAGEWIND_VR_MV_FORCE=448x448` makes the copy per eye every boot, so the fault is no longer luck.
+- **The light shafts used the left eye's camera in both eyes**: their constants (projection, then the inverse view)
+  were kept per address in `sync_cam_buf`'s cache after `UpdateUniformBuffer` had changed them, and `vr_sync_patch_any`
+  only looked records up by the view. The cache entry is now checked against newer updates; records are also found by
+  the inverse view, and a projection in the four rows before it becomes the right eye's.
+- **Speed**: the light shafts' fix and set_reuse's (below) first cost multiview 8% (220.9 to 203.4 headset fps, `bench.py --ab 3`): every update
+  remade a set holding the eyes' blocks, and every block found written again was searched again under the frames' lock.
+  The set now follows multiview's table's ranges, and the search keeps its copy of the records until a new one is
+  made: 220.3 against 222.4 before (noise).
+- **opt set_reuse**: a descriptor set holding the eyes' own constant copies was kept after an update had changed them
+  (their copies never told the memo which updates touch them); now any update remakes it.
+- **New case `mv-layers`** (`tools/vr/test_vr_mv_layers.py`): Multiview with the eyes 0 m apart and the same field,
+  the shadow copy forced per eye, two laps of Kakariko (noon, a rainy night) and Hyrule Castle; the shafts' images, the
+  camera blocks, the blurs and the eyes' pictures compared. The build before: 18 failures; now: passes (shafts at most
+  0.27% apart, 95 of 95 camera blocks the eye's own, the pictures 0.00-0.07 of 255 apart).
+- **Tools**: `SAVAGEWIND_VR_MV_DIFF=<file>` (VR builds): when the file appears, the next frame's passes are compared eye
+  against eye, target by target (and draw by draw for targets `SAVAGEWIND_VR_MV_DIFF_W` wide: constants, textures,
+  shaders) into `<file>.txt`. fake_xr `FAKE_XR_FOV_SYM=1`: both eyes the same symmetric field. validate.py `--only`,
+  `--no-menus`. `swing-hits` counts the sensor's steps (`swing_sensor_steps`): polled every 0.2 s it missed the cut one
+  run in four.
+- Kakariko's cliff at y 90 (a patch bottom left apart between the eyes) is the game's shadow noise: the same eye changes
+  as much between two shots.
+
+## 2026-12-15, night (the merge's full suite: Multiview's eyes parted by a translation form; the horse test)
+
+- **Multiview's eyes apart since the merge**: `eyes-multiview` (the eyes 0 m apart) found 0.9-4.7% of the picture
+  differing between the eyes in eight runs, a soft patch over the far land and the sky, against 0.00% on the build
+  before. Bisected with upstream's switches (`SAVAGEWIND_OPT_OFF`): all off, 0.4%; the culprit `xlate_lean`, its form 4
+  (MAXWELL_LEAN_NO_TINT: the per-draw tint code left out of the fragment shaders); forms 8, 32 and 1 + 64 left out each
+  still failed (readback_keep off alone passed once, by chance). VR builds now default xlate_lean to 123 (every other form
+  kept): 0.32% and 0.98% in two runs. Why the tint's absence parts the eyes is not found yet (`SAVAGEWIND_OPT_ON=
+  xlate_lean=127` brings it back to look).
+- **ride-swim**: each run mounts another wild horse on other ground: the same stick walked one 4.5 m in 3 s and another
+  27.7 m, and Link on foot walked the same on both builds (15.6 against 15.7 m): the thresholds were 10 m and 10 m, now
+  2 m walking and 3 m spurred (a horse left standing, 0.01 m, still fails), and the brake is held 1.5 s (0.8 left one
+  at 1.9 m/s).
+- **Old runs pruned**: the disk filled up (89 GB of old test folders); regress.py keeps the newest three runs beside its
+  `--out` (`SAVAGEWIND_REGRESS_KEEP`).
+
+## 2026-12-15, evening (Savage Wind's test to 5ea9bbe merged; every unit test target passes)
+
+- **Merge**: 12 more commits of `upstream/test` (to 5ea9bbe: crashes on AMD, Intel and fast travel, shader
+  precompiling without stutter, the Steam Deck's render thread, dispatcher and game code generator, code patches
+  .pchtxt/.ips, settings search, Equip Set), 9 conflicts (docs/vr/UPSTREAMS.md). The game code regenerated; at -j32
+  clang crashed on three generated files (memory), -j12 built them. The VR page's rows are in the new settings search
+  on the start screen (in game they are the game's own Options > VR).
+- **The quick suite on it**: 36 of 39; `eyes-stereo` (the first picture after the - menu, once) and
+  `fire-light-stereo` (known) passed again; `magnesis-spin` had picked a big iron slab, which does not turn under
+  the spin (its weight or a constraint; the spin gave it up as meant): the test now tries once more from a step aside
+  when that happens.
+- **Every `test-*` target passes (61; 18 failed before, the same on main)**: the tests linking SDL3 take it from
+  DEPS (`TEST_SDL`: they assumed a system SDL3; run them with LD_LIBRARY_PATH=$DEPS/lib, an rpath breaks on a path with
+  a space); stubs of BOTW VR's own for what the tests do not link (`rt_mirror` in eight, `control_settings_live`, the
+  live settings watcher's clock); `test-two-button-rows` finds imgui; `gen_collectibles.py` reads the main field's
+  Static units from Pack/TitleBG.pack as the runtime does (an extracted RomFS has them only there: it found 7 Koroks
+  of 900); `test-sw-update` says it is Windows only elsewhere. `test-cli` (it builds the whole game first): its script
+  against the built binary, 0 failures.
+
+## 2026-12-15, later still (Magnesis: the wrist turns the held object, U08)
+
+- **U08 done**: with something held by Magnesis, the main hand's grip held turns it as the hand turns (BetterVR's
+  GetMagnesisHeldBodySpin: an angular velocity toward the rotation at the grip times the hand's turn since, 15 per
+  radian behind, at most 20 rad/s); let go, it stays as it was left while Magnesis holds it (left to the game it went
+  back to the nearest quarter turn from the grab). `SAVAGEWIND_VR_MAGNESIS_SPIN=0`: off. `vr` gives
+  magnesis_body_yaw and magnesis_spin_rate.
+- **How** (docs/vr/re-notes.md): the held body from the action (+0x250, +0x48, +0x190: ksys's RigidBody, checked by
+  its hkpRigidBody's user data), its rotation from the hkpRigidBody's motion, the angular velocity into the RigidBody's
+  motion accessor (+0x140) by a thread of its own every 100 us while it spins or holds: written once a frame from the
+  game's thread it was always written over before Havok took it. The thread stops the moment Magnesis lets go or the
+  body no longer checks out.
+- **Tools**: `mem find hkt:` (Havok transforms near a point) and `mem find near:` (floats in a row).
+- **Test** `tools/vr/test_vr_magnesis_spin.py` (suite `magnesis-spin`): the iron box grabbed, the hand turned 60
+  degrees with the grip held: the box turns 60.0; the grip let go and the hand back: it stays (0.0). 30 and 45 alike.
+  `--no-spin` is the negative control (fails: 0.0).
+- **The sand seal (P15, partly)**: the move flags' 1 << 17 (BetterVR's IS_RIDING_SAND_SEAL) is read as `seal`: on a
+  seal the grip away from the slots no longer grabs (A would make Link jump; BetterVR counts the seal as riding there),
+  and none of the horse's controls apply. `test_vr_gestures` (188 checks; without the change 2 fail). The view on a
+  seal follows Link's head as everywhere. Not seen in the game: sand seals are placed by the game's automatic
+  placement, never at one place a test can go to.
+- **Objects that do not turn** (a door, a sliding block: BetterVR skips them by a Magnesis manager flag not found
+  here): the spin gives up on an object that comes no nearer a turn of over 20 degrees asked of it for 0.6 s, until the
+  next grab (suite `magnesis-spin-stuck`: `SAVAGEWIND_VR_SPIN_DRY=1` asks for the turn and writes nothing).
+- **Left**: the headset.
+
+## 2026-12-15, later (B08 fixed: the head's shadow kept through the materials' view options)
+
+- **Found** (one boot, the head's bytes written by hand with `mem write` and shot between, in the field at noon):
+  the unit's +0x58 table holds each material's options for two views, 12 bytes each; byte 0 is 0x09 and **bit 0 of
+  view 0 puts the material in the camera's passes**. Cleared for the face, head, eyeballs, eyelashes and the hair's
+  materials, the head is drawn in neither eye (Stereo's and Multiview's) and the sun's pass still has it: the shadow
+  keeps its head. Bit 3, or view 1's byte, changed nothing; the shape switches (+0x30, +0x33) are no longer touched
+  (`SAVAGEWIND_VR_HEAD_SWITCHES` 1|2|3 brings them back to compare, 0 hides nothing).
+- **`vr head shown` left the head hidden**: with the materials' way not in use, what it had cleared went back only
+  when hiding. Now it goes back whenever that way is not in use, so the live switch works (and a test can compare in
+  one boot). A unit freed and made again at the same address is started afresh (its +0x58 compared).
+- **Belt pouches** no longer hidden with the hair (an `_Extra_` armor model carries both; `Mt_Pouch*` skipped).
+- **Test** `test_vr_head_shadow.py` rewritten to one boot: materials, shown, squeezed and materials again through
+  `vr head`, each shot waiting for the sun (up to four tries; a cloud stayed once even with `weather clear`). Under the
+  eye it counts the hair's colours (hidden 0.00%, drawn 11-21%, +0x30's outline 1.0%: Link's idle moves the head between
+  shots, so place-by-place comparisons failed); the shadow's top within 40 rows of the shown shot's (squeezed: over 50
+  lower). Suite cases `head-shadow` and `head-shadow-multiview`; `--switches 0` and `--switches 3` are the negative
+  controls (they fail).
+
+## 2026-12-15 (Savage Wind's test branch to 3bdeeaa merged; B08's shadow had no head)
+
+- **Merge**: Savage Wind `upstream/test` to 3bdeeaa (0.7.2: dialogue and hard-disk stutter fixes, Mirrored world, code
+  mods, `rt_game_dir`, the `cache_gate` pipeline gate, achievement notices with no overlay, a longer Savage draw
+  distance), 24 files in conflict, resolved on `merge-sw-3bdeeaa`. VR's post images keep 38-50 and the mirror's moved to
+  51-57; frame generation's image 5 is VR's, 6/7 the mirror's. Builds VR and flat (`vr_sync_mode` guarded by SW_VR).
+- **Mirrored world off in VR**: `rt_mirror()` is false in VR whatever the setting (each eye flipped swaps the parallax
+  and fights the head's pose and the hands); the row is left out of Options in the headset. Test
+  `tools/vr/test_vr_mirror_off.py` (suite `mirror-off`): each eye before and after `set mirrored_world 1` correlates
+  with itself, not with itself flipped. Code mods (`exefs/subsdk*`) load in VR with a note in the log; the suite runs
+  with `SAVAGEWIND_NO_CODE_MODS=1`.
+- **The suite on the merge**: 45 of 47. `depth-multiview` passed on a second run (its Stereo reference 24% then 7.8%,
+  known). `head-shadow` failed twice and, looked at, had been passing by chance: **B08's shadow had no head**, on main
+  too. The shape's switches at +0x30 and +0x33 were taken for the two views'; one at a time, +0x33 alone leaves a
+  headless shadow and +0x30 alone keeps the head in the shadow but leaves the head's outline under the eye in the
+  tunic's colours (a depth pass of the camera's goes with +0x33). Both stay zeroed (nothing under the eye) and B08 is
+  partly done in FEATURES; `SAVAGEWIND_VR_HEAD_SWITCHES 1|2|3` picks them to compare, `SAVAGEWIND_VR_TRACE_HEAD` logs
+  the shapes hidden (Link's pouches are among them, from an `_Extra_` model: to look at).
+- **head-shadow rewritten**: the weather held clear (a cloud over the sun in one boot left no shadow), the shadow's
+  top measured on the blurred picture (shown 125-144, squeezed 207-270, the shadow's switch kept 154-161: `--switches 1`
+  is that measure's positive control), the head not drawn under the eye as before; the shadow's head is printed, a
+  check only with `--want-shadow`. The outline +0x30 alone leaves under the eye was seen in the pictures: across boots
+  Link's idle and the light change more than it does, so no measure caught it reliably. The live `vr head` switch changes nothing on screen (to look at).
+- **Left**: B08's shadow (done later the same day, above); Windows and Steam Frame builds of the merge; a headset test.
+
+## 2026-12-14 (three more AI checks: roomscale at a rock, the quick menu's view, the paraglider)
+
+- **Roomscale against a rock (K07)**: `tools/vr/test_vr_roomscale_wall.py` (written 2026-12-12, run now): a 50 cm step
+  in the open moves Link 0.53 m; a 60 cm step into the rock ahead of the Great Plateau's start moves him 0 m, roomscale
+  gives up ("Link could not reach the head") and the eye comes back to 0.18 m from his head. Roomscale off (negative
+  control): 3 of 4 checks fail. In the suite (`roomscale-wall`). The tests' boot now retries a reply the game cut off
+  (it raised and left the game running: `test_vr_game.launch` does not give it a process group, so `stop_game` now
+  kills the process alone when the group kill fails).
+- **A quick menu keeps the view (C35)**: `vr` gives `view_yaw` (the heading the view is drawn with).
+  `tools/vr/test_vr_quickmenu_view.py` opens the weapons' menu (the grip over the right shoulder), picks with the right
+  stick and lets go of the grip with the stick still pushed, as a player picks: the game turns its camera 178 degrees
+  and the view keeps 0. With `SAVAGEWIND_VR_KEEP_VIEW=0` the view ends 27 degrees off (negative control; letting go of
+  the stick first did not show the bug, so that order is the test's). The same push with no menu turns the view 112
+  degrees (positive control). In the suite (`quickmenu-view`).
+- **The paraglider (I06)**: `tools/vr/test_vr_glide.py` at Zora's Domain, 40 m up: the Quest layout's jump (the right
+  stick up) opens it (flags 1 << 15), 3.1 m/s down, the left stick steers him 15 m in 2 s, the eye 0.28 m from his head.
+  No jump: he lands and the test fails. `play_water.py` pressed B (the cancel), which is why its glider did not always
+  open. In the suite (`glide`).
+
+## 2026-12-12 (the translating thread +5%; Multiview the default; the eyes' depth in Multiview; foveated rendering; photo mode)
+
+- **Ladders on a real ladder (C34)**: the map's placement (Map/MainField/*_Dynamic.smubin, read with the save
+  converter's BYML reader) has ladders: the riverside Bokoblin bases' stand in water (Link swims there), the Gerudo
+  Highlands' are on land. `tools/vr/test_vr_ladder_real.py` puts Link 1.5 m from one (-1583.6, 143.1, 2381.7), turns
+  the head to it and walks him on with the thumbstick, then turns the head 0 / 90 / -90 / 180 degrees and pushes
+  forward. Without BetterVR's stick turn he climbs 3.5 m in 2 s every time: here the game reads the stick against Link
+  on a ladder. With the turn (on until now) he did not climb at all looking 90 degrees aside. The turn is off by default
+  (`SAVAGEWIND_VR_LADDER=1`: on); the test is in the suite (`ladder-real`). (`look` does not steer the walk in first
+  person: the view keeps the game camera's fast turns out; the head does.)
+
+- **Multiview +18% (166.9 -> 196.5 headset fps)**: profiled, multiview's translating thread spent ~12% copying and
+  zero-filling the per-eye constant block (cb3): the right eye's 64 camera rows came after the whole declared block
+  (4032 rows for a dynamically indexed one) and the gap was zeroed every time - 1.3 GB a second against 75 MB of the
+  game's bytes. Now the right eye's rows come first and the game's bytes after (translate.c cbuf_ref, exec.c
+  cbuf_info), built in the transient memory directly, the range ending with the game's bytes (a read past them gives
+  0 by robust buffer access, as the single-eye path's). The camera-row search skips rows that are not unit length.
+  Eye-match, eye-shift, eyes-multiview, hands, third person, depth: unchanged. Writing the old layout in place (no
+  second copy) alone gained nothing: the zero-fill was the cost. The patch's own searches (4-5% each) are memory
+  reads, not comparisons: a cheaper test changed nothing and was left out.
+
+- **The translating thread, profiled on Linux** (`perf record` on the game in Stereo, fake_xr): the thread busy ~97%,
+  the limit. ~5% of it went to asking, for nearly every draw, whether the headset shows play (`vr_world_view`: the
+  game's screens, event and pause walked each time, plus a clock read), through the sun flare's skip (asked before the
+  shader hashes it checks), the eyes' field in the constants, `vr_sync_mode` for every command of a list and the sync
+  census call. Now: the answer kept for 32 asks within a presented frame per thread, the hashes first, the mode once a
+  list, the census only with its variable. **Stereo 116.7 -> 122.5 headset fps** (4 interleaved rounds, Great Plateau,
+  the Performance preset). What is left is flat: the command loop (~10%), `draw_` (~15%), descriptor sets, constant
+  buffers; the recorder's 60 us spin is upstream's tuning.
+- **Multiview is Automatic's choice** (165.9 headset fps against Stereo's 122.5): it was held back since a headset
+  report (2026-11-25: smoke, ground, a marker in one eye) that the eye-match checks, with the eyes 0 m apart, could not
+  see again. `tools/vr/test_vr_eye_shift.py` (suite `eyes-apart-multiview`) looks with the eyes apart: in one boot the
+  head is captured at A, then moved right by the IPD (B: its left eye where A's right eye was), then back at A (C).
+  A's right eye against B's left eye, less A's right against C's right (what moved over the same seconds: water,
+  leaves), shows anything an eye drew from the other's place. Kakariko, four yaws, the picture's upper 60% (Link's
+  hands below follow the head with a lag of their own): Multiview 1.8, -0.6, 0.2, -0.7% beyond time; Stereo alike. The
+  IPD alone changes 12-29% of the picture, so the test can see such a pass. Multiview is no longer behind Experimental
+  features; the Rendering text in the 14 languages says so.
+- **The eyes' depth in Multiview (V15)**: `SAVAGEWIND_VR_DEPTH=1` made Automatic fall back to Stereo. Multiview's depth
+  is per eye (two layers); its candidates were left out (`cam_best` takes one-layer images) and the right eye, the
+  frame's second present, came after the candidates were let go. Now the presented eye's layer goes to its depth
+  swapchain, the right one from the pair's kept depth. fake_xr saves each view's composition depth at a `shot`
+  (`<tag>_depth.pgm`, 16-bit) and logs it; `tools/vr/test_vr_depth.py` (suite `depth-per-eye`): in Multiview and
+  Stereo both eyes get depth with the world in it (82%), the right eye's is not the left one's and is the left one's
+  seen from the right (on the fields' common grid: Multiview 15 steps, Stereo 12). Still off by default (Virtual
+  Desktop lost the GPU with it).
+- **Foveated rendering (O07)**: Options > VR > Foveated rendering (`vr_foveated`, `SAVAGEWIND_VR_FOVEATED=low|medium|high`,
+  off by default, a restart, 14 languages). VK_KHR_fragment_shading_rate's attachment inside the game's own passes:
+  the eyes' full-size scene passes (a colour target of the scene's group at the frame's largest scene size) get a map
+  of 16x16 texels, 1x1 around where each eye's axis falls in its picture (Stereo: 0.62 / 0.38 across in fake_xr;
+  Multiview's union field: 0.50), 2x2 and 4x4 further out (High: 12 / 23 / 64%). A layer an eye; Multiview binds
+  both. Every graphics pipeline gets the rate state and flag only with it on, so the precompiled pipelines are
+  compiled again then. RTX 3090: at 1440-line eyes nothing changes (the CPU is the limit); at 2160 the GPU's busy
+  share 85.5% -> 79% (Low), 76.5% (Medium, High); at 3600 (GPU-bound) 13.7 -> 16.0 headset fps. `test_vr_foveated.py`
+  (suite `foveated`): the picture's edge in 4x4 blocks (the gradient at the block boundaries 15x, Stereo far more),
+  the middle the same as off, in Multiview and Stereo. Options > VR > Experimental features (nothing behind it now)
+  is no longer shown.
+- **Photo mode in the headset (S11)**: the free camera's view went to the eyes as it was - no head tracking, both
+  eyes the same picture, first person still on. Now the head is put on it as on the game's camera in third person
+  (first person off while it is on). Control `freecam on|off|toggle`; `tools/vr/test_vr_photo.py` (suite
+  `photo-mode`): the head turned 60 deg changes 92% of the picture, the eyes differ, first person back after.
+- **B07**: `tools/vr/test_vr_improvised.py` (suite `improvised-weapons`): a Torch (Weapon_Sword_043) and a Tree Branch
+  (044) equipped by `save_equip.py`, taken out by the shoulder grip and swung by hand: in the right hand, their attack
+  sensor on during the cut only.
+- **The suite on the new default**: 29 of 36 at first. The failures were the tests: `throw`, `ride-swim` and
+  `fire-light-stereo` fail now and then on the build from before today too (a wild horse's pace; Lurelin's torches at
+  4.1-4.4% against a 4% limit), `depth-multiview` passed on a second run (its Stereo reference moved 8-24% between
+  runs), `eyes-apart-multiview`'s margins were wrong (time's own differences below zero; the IPD floor) and are fixed.
+  `head-shadow` compares three boots and the grass sways between them by more than a head's shadow: it passes and
+  fails alike on the same build; `vr head shown|materials|squeeze` switches the head's hiding live so it can be
+  compared in one boot (to do: a measure that sees the head's shadow there).
+
+## 2026-12-11 (third-person camera through walls, P14; a translating-thread try)
+
+- **Camera through walls** (Options > VR, `vr_camera_through_walls`, `SAVAGEWIND_VR_CAMERA_THROUGH_WALLS=1`; off by
+  default, 14 languages): the game pulls its camera in along the line to Link's head when something is behind him; the
+  camera keeps its free distance (the longest unpulled one of the last 2 s, kept while it stays pulled in) along the
+  same line. Not BetterVR's (it skips the collision in first person only, for speed). The rock ahead of the Great
+  Plateau's start, the head turned away: the game's 6.0-6.7 m became 1.86-2.07 m; with the option 6.8 m
+  (`tools/vr/test_vr_through_walls.py`, case `through-walls`; `SAVAGEWIND_VR_TRACE_WALLS=1` logs it).
+- **Found:** the VR options' environment variables read "1" as off for any toggle not listed (they assume on by
+  default): Spectator view's and this one's are listed now.
+- **The translating thread:** profiled in Stereo (`bench/profile.py`): the profiler's own zones look big only while it
+  records. Skipping the cycle counter in zones when not recording measured nothing (118.6 against 119.8 headset fps,
+  3 runs each): not kept.
+- **Magnesis (U08):** `play_magnesis.py` now picks Magnesis every time (the runes' row from its start, one push moves
+  two slots), grabs with A (the Quest layout) and follows the dropped sword by its object; the grab itself did not take
+  yet (the sword lay in tall grass): the next step before the wrist's spin.
+
+## 2026-12-11 (Link's head keeps its shadow in first person, B08)
+
+- **Found on the Switch** (the control's `mem` commands, fake_xr): the object `vr_skel_calc` gets for Link is the game's
+  model unit (a vtable; the FMDL at +0xe0); its draw shapes, one per material, are at +0x20 (count at +0x10), each with
+  its material wrapper at +0x28 (FMAT at +0x10, the name at FMAT+0x10). Link's: Belt_A, Belt_C, Earring, Eyeball_L,
+  Eyeball_R, Eyelashes, Face, Head, Lower_Skin, Underwear, Upper_Skin. The unit's +0x58 holds the materials' view options
+  (11 x 2 views, 12 bytes each, bit 0 the main pass, as BetterVR's Wii U layout), but clearing them changed nothing on
+  its own; a shape's bytes at +0x30 and +0x33 are its two views' draw switches: zeroed, the shape is not drawn and Link's
+  shadow still has it (the shadow goes another way).
+- **Now:** in first person the face, head (hair), eyeballs and eyelashes are switched out (a head armor: every shape),
+  instead of squeezing the head's bones, which took the shadow too; third person puts them back
+  (`head_by_materials`; `SAVAGEWIND_VR_HEAD_SHADOW=0`: the bones squeezed). `vr` head_shapes_hidden counts them.
+- **Test** `tools/vr/test_vr_head_shadow.py` (case `head-shadow`): looking down at noon, the picture under the eye like
+  the squeezed run (5.4 against 29.7 with the head shown) and more shadow ahead than squeezed (20.4% against 17.3%).
+  Third person, climbing, walking, attacks and moving hands still pass.
+
+## 2026-12-11 (spectator view; sun shadows once a pair and Multiview looked into)
+
+- **Spectator view (O08):** Options > VR > Spectator view (`vr_spectator`, `SAVAGEWIND_VR_SPECTATOR`; off by default):
+  the window is shown and updated in play (as `SAVAGEWIND_VR_MIRROR=1`) and `window_eye` blits the presented eye's
+  HUD-less picture (the headset's), its middle 16:9 into a 16:9 box as wide as the window, black above and below. In
+  the 14 menu languages. `tools/vr/test_vr_spectator.py` (case `spectator`): ~120 frames a second drawn so, none once
+  turned off, the boxes 16:9 (eye 1374x1440 -> 1374x772 in the 1374x1363 window). The window's own picture can't be
+  captured in play (the `shot` command saves the game's picture); the risk that made the mirror opt-in (a present the
+  system holds froze the headset, X11) stays, so the option says to turn it off if the headset stutters.
+- **Sun shadows once a pair (O13), looked into, not done:** a pair's constant buffers dumped (`SAVAGEWIND_VR_CBUF_DIFF`,
+  `[cbuf-full]` now with the target's size): the shadow passes (896x896) read the cascade block at slot k=3, 256 bytes,
+  one per cascade; between the eyes its translation moves by ~0.3 in clip space (cascade 0: -142.11 against -142.42 at a
+  0.185 scale, ~1.7 world units), which is why the right eye's shadows moved with the left eye's maps. The lighting
+  passes do not hold those rows as they are (no exact match in the right frame's other blocks: they are combined with
+  the camera), so substituting the blocks is not enough: the fix is the game's cascade fit using the pair's left camera
+  in the right frame (reverse engineering), for ~4% fps.
+- **Multiview against Stereo with the eyes apart:** a test that captured both modes at the same places with real eye
+  separation could not compare them: the game camera's heading differs between boots (and Multiview's field is
+  symmetric), left against left already 46-87% apart. Kept out of the suite; it needs the heading set by command first.
+
+## 2026-12-11 (ray tracing and frame generation measured in VR; SWMM+ tested)
+
+- **Ray tracing in Stereo** (`SAVAGEWIND_RT=1`, `bench/validate.py`, seven places, eyes 0 m apart): the eyes match
+  (worst capture 3.5%, as Stereo's own 3.0%), but **40 headset fps against 123**: it stays off in the headset (S17).
+- **Frame generation** (`SAVAGEWIND_VR_FG=1 SAVAGEWIND_FG=fsr3`): 176 "headset fps" against 123, the eyes match in
+  `validate.py` and `test_vr_stereo_sync.py` - but each generated frame ends an OpenXR frame with the last real frame's
+  eye pictures (`vk_frame_end` -> `vr_frame_record` -> `vk_vr_images`): the headset never gets an interpolated picture,
+  only repeats, and the runtime reprojects by itself. It stays off (S05). A real one would need FSR 3 per eye with each
+  eye's own history, and pays only below the headset's rate.
+- **SWMM+** (`tools/vr/test_vr_swmm.py`, in the suite as `swmm`): Configuration's SWMM+ question writes SWMM+'s
+  settings.yml naming the BOTW VR executable and starts it; SWMM+'s Launch (`SWMM_LAUNCHED=1`) goes straight into the
+  game with "Open this screen first" on, with the headset getting the world (483 world frames in 2 s). 7 of 7 (S18).
+- **Found on the way:** `tools/venv` had gone into git as a symlink in the 0.7.2 merge (`git add -A tools`), which made
+  `main`'s own venv a link to itself when `main` moved; taken out of git, `.gitignore` covers a link too, venv made
+  again. `main`'s game code library was also still the pre-merge one (`make gen` again).
+
+## 2026-12-10 (alpha 2026.12.10.2 released)
+
+- **Released** [alpha 2026.12.10.2](https://github.com/guideahon/BOTW-VR-RECOMP/releases/tag/vr-2026.12.10.2): the
+  first on Savage Wind 0.7.1 / 0.7.2, and the first with signed AppImages (`<AppImage>.sig`; the x86_64 one checked
+  with the built-in key: `openssl` "Verified OK"). Windows zip, x86_64 and Steam Frame aarch64 AppImages.
+- **Before it:** regression suite 27 of 27 (every mode) on the merged build; CI's Tests failed on `i18n_check`: Turkish,
+  a language upstream added, had none of BOTW VR's 180 strings, and the update button's new line had no translation:
+  both added, Tests green.
+- **Its notes:** the first start sets the game up again (new generator) and the shaders are made again; on 28.4 or
+  earlier do not press UPDATE (#2); from this release on UPDATE installs the next BOTW VR release by itself.
+
+## 2026-12-10 (Savage Wind 0.7.1 and 0.7.2 merged into main)
+
+- **Merged:** `main` into `merge-beta1` (2026.12.10.1 and after), then `upstream/test` (89 commits: 0.7.1 and 0.7.2's
+  batches 1-5), then `merge-beta1` into `main`. 24 + 37 files with conflicts; how each was resolved is in
+  [UPSTREAMS.md](UPSTREAMS.md). VR keeps its own version, updater and key; Savage Wind's nightly channel is not shown in
+  VR builds; the VR page moved to id 40, VR's post images past GTAO's.
+- **Found on the way, likely the frozen animals (2026-11-24):** VR hid the sun's flare by zeroing every occlusion
+  query; Savage Wind 0.7.1 found (#1361) that a sun counted as unseen keeps enemies from chasing. Now only the sun's,
+  reported as 1, as upstream. To confirm in the headset.
+- **Tests:** regression suite 27 of 27, every mode (`video-settings` failed first: Savage Wind 0.7.1's Savage preset
+  is at 100% render scale, not 150%; the test now reads the preset's own); VR unit tests pass; updater 27 of 27. A first
+  run crashed at start (`the game code has no address for byml_get_string`): the game code library was the one made
+  before the merge (`make` relinked it); `make gen` and a rebuild fixed it - a player's start screen rebuilds it.
+- **Left:** a release (Windows and Steam Frame are built by CI only), a route in the Quest 3.
+
+## 2026-12-10 (Video settings in the headset: an automated check)
+
+- **`tools/vr/test_vr_video.py`** (Stereo, fake_xr, each setting changed live through `set`): Render scale 150 draws
+  the scene at 1.5 times the eye's image (V09), Snapdragon GSR at 75% draws it smaller and brings it up with
+  `sgsr1` with both eyes as far apart in brightness as without it (V17), and the Potato and Savage presets take (render
+  scale, upscaler, anti-aliasing) with the scene at half and 1.5 times (S02). Both eyes captured and lit at each step,
+  ~250 world frames a second. In the regression suite as `video-settings` (27 cases).
+- **What the test needed:** `vr` now says `scene_per_mille` (the 3D scene's size against the final image's: render
+  scale divided by the upscaler's mode); `set graphics_preset <name>` applies a preset as the Options page does.
+- **Found while writing it:** with an upscaler on, Render scale multiplies the upscaler's own mode (GSR at 75% with
+  Quality: 50%); with it off, Render scale only changes the 3D scene (the HUD stays sharp). The pictures' "sharpness"
+  is no measure of Render scale: supersampling lowers it (less aliasing), Potato's sharpening raises it.
+- **Shots helper** `tools/vr/vr_shots.py` (both eyes by fake_xr's `shot`, each line acked and each file read only once
+  complete): the colour and video tests use it; it waits for the whole picture, a file read half-written failed a run.
+
+## 2026-12-10 (the in-app Update installs signed BOTW VR releases)
+
+- **BOTW VR's own signing key** (ECDSA P-256, made with openssl): the public half in `runtime/vr/botwvr_update_key.h`,
+  the private one outside the repository (the maintainer's machine; it goes in as the `BOTWVR_UPDATE_KEY` secret).
+  VR builds carry only this key, not Savage Wind's: a Savage Wind release can never pass (issue #2, twice over).
+- **`vr-release.yml`** signs each AppImage with the secret (`tools/sign_update.py`, `<AppImage>.sig` uploaded with it)
+  and stops if the secret is not the built-in key; without the secret it warns and the release goes out unsigned.
+- **The AppImage:** a release with its `.sig` is downloaded, checked (size, GitHub's sha256, the signature), started
+  once (`--update-health`) and put in place of the running AppImage, as Savage Wind does; one without a `.sig` (every
+  release up to 2026.12.10.1) still opens its page (`update_opens_page`). The download address must be BOTW VR's.
+- **Tests:** `make test-update-appimage` 27 of 27 (new: `vr_signed_release_installed`,
+  `vr_signed_with_another_key_refused`); `make test-update-core` passes; the VR binary has BOTW VR's key and not Savage
+  Wind's.
+- **Left:** the secret (the maintainer adds it), then a release signed and an update from it in a real AppImage.
+  Windows: SW Update is not in the VR zip.
+
+## 2026-12-10 (Colour vision in the headset; BOTW VR's issue forms)
+
+- **Colour vision never reached the headset (S07):** Accessibility > Colour vision is applied when the picture is
+  presented to the window (`vk_present_draw`, present_cvd.frag), but the eyes take the game's picture before that (the
+  HUD-less copy and the HUD apart, `vr_hud_prepare`): a colour-blind player got nothing in VR. Now the same matrix is
+  put on each eye's picture and on the HUD's (`vr_colour_vision`, vr_cvd.frag; the HUD's alpha kept; linear or sRGB
+  as the picture's format says), into images of their own (post images 46-48). Off (the default): nothing runs.
+- **New test** `tools/vr/test_vr_colour.py` (Stereo, both eyes by fake_xr's `shot`, each shot waited for): Saturation
+  -100 makes both eyes grey (colourfulness 0.0 against 78), back to 0 restores it, tritanopia moves both eyes' colours
+  by 51 and 61 (the world alone: 3.4 and 3.7). Without the fix: 3.5 and 2.6, FAIL (the negative control). In the
+  regression suite as `colour-in-headset` (26 cases). `colour_vision` and `colour_vision_strength` can now be set live
+  through the control `set` (they were not in its table).
+- **Issue forms of BOTW VR's own** (`.github/ISSUE_TEMPLATE`): the bug report asks for the BOTW VR version, the build
+  (Windows, x86_64, Steam Frame), the headset and runtime, Options > VR > Rendering, first or third person, the
+  feature's ID, mods; flat bugs go to Savage Wind. The feature request points at FEATURES and STATUS first.
+- **Looked at and moved up a size:** O08 (spectator view) needs the window presented in play, off since presents held
+  by the system froze the headset; H10 (markers at depth) needs the markers out of the HUD's flat layer.
+- **Left:** the update installed in place needs a BOTW VR signing key (a CI secret): the user's call.
+
+## 2026-12-10 (alpha 2026.12.10.1 released)
+
+- **Released** [alpha 2026.12.10.1](https://github.com/guideahon/BOTW-VR-RECOMP/releases/tag/vr-2026.12.10.1): `BOTWVR_RELEASE` bumped (149ef08), tag
+  `vr-2026.12.10.1`, `vr-release.yml` run twice (x86_64 + Windows, aarch64): Windows zip, x86_64 and Steam Frame
+  aarch64 AppImages (with `.zsync`). Notes: the issue #2 warning for 28.4 and earlier, what's new, what to test.
+  [Issue #2](https://github.com/guideahon/BOTW-VR-RECOMP/issues/2) closed.
+- **Regression suite:** 22 of 25 at first; `pair-anchor-stereo` and `body-walk-stereo` lost captures and `eyes-stereo`
+  ran at 41 fps (min 115) while another program shared the GPU (an LLM server). Run again with the GPU free: 3 of 3,
+  so 25 of 25. Harness weakness seen: the tests' `send()` waits 5 s for the ack and goes on anyway, so a slow game
+  gets its shot request overwritten.
+- **Updater against the real feed** (the 28 real releases, served locally: GitHub's unauthenticated limit was spent):
+  28.4 installed says up to date; 26.2 offers 28.4 with the right file and page and refuses to install; 12.10.1 says
+  up to date.
+
+## 2026-12-10 (the in-app Update no longer installs Savage Wind over BOTW VR, issue #2)
+
+- **Why it happened:** the AppImage asked Savage Wind's releases (`REPO` in update_appimage.c) and compared them with
+  BOTW VR's version, `alpha-2026.11.28.4`, which is not a Savage Wind version: one that can't be read counts as older
+  than any, so every Savage Wind release looked newer, and signed with Savage Wind's key (which the build carries) it
+  passed the security check and replaced the VR AppImage. Windows VR builds ship no SW Update: never affected.
+- **Now (SW_VR builds):** the AppImage asks `guideahon/BOTW-VR-RECOMP` only, takes only `vr-*` tags, compares BOTW
+  VR's own release (`uc_vr_release_cmp`: `vr-2026.11.28.4` = `alpha-2026.11.28.4`, a missing `.N` is 0) and needs its
+  platform's file (`-x86_64.AppImage`, `-aarch64.AppImage`); UPDATE opens that release's page (`xdg-open`,
+  `update_open_page`) and `appimage_install` refuses: BOTW VR's releases are not signed, so nothing is installed by
+  itself. `savagewind update` says "BOTW VR <release> is out" with the page. Flat builds unchanged.
+- **Tests:** `make test-update-core` (BOTW VR's versions and picking; Savage Wind's releases passed over, with the old
+  picker as the negative control); `make test-update-appimage` with a VR build of the tool, 25 of 25 (new:
+  `vr_savage_wind_not_offered`, the plain build offering it as the negative control; `vr_own_release_shown_not_installed`).
+  That suite had not linked since 476b6ee (2026-11-11: `plat_exe_path`, `APPDIR`); fixed in the test. The real binary
+  compiled with VR names only BOTW VR's feed; the live check against GitHub was rate limited at the time.
+- **Left:** builds up to 28.4 still have it (the next release's notes must say so); an in-place install needs a
+  signing key of BOTW VR's own (STATUS, left to implement).
+
+## 2026-12-10 (the docs brought up to date; what is left)
+
+- **The feature table** has the work of 2026-11-26 to 11-30 as rows: B12 (moving hands in stereo), B13 (the body
+  posed once a pair), B14 (gear while running), V19 (torch light in both eyes), P16 (third person turned once), C36
+  (A on a wall), R08 (multi-shot bows), H13 (VR loading tips), O25 (own version), O26 (the AppImage without a Vulkan
+  driver); H11 (the stamina wheel), G13 (no mouth disc) and A07 (attack animation off) updated. 203 rows.
+- **STATUS** rewritten: where the code is (28.4 released, `main` ahead, `merge-beta1` apart), what was done, and two
+  lists, **left to fix** and **left to implement** (by size). **CHECKLIST**: what to test in the next build.
+- **Found while checking:** the in-app Update still downloads Savage Wind's releases (`REPO` in update_appimage.c and
+  windows_update.c, [issue #2](https://github.com/guideahon/BOTW-VR-RECOMP/issues/2)): first on the list to fix; the
+  checklist tells testers not to use it.
+
+## 2026-11-29 (Savage Wind 0.7.0-beta.1 merged)
+
+- **Savage Wind Beta 1 merged** (branch `merge-beta1`, on top of the day's uncommitted work saved as
+  `wip-sessions-2026-11-29`): the performance work (PGO retrained, `-O2` game code, faster constant buffer copies),
+  mods and SWMM+, achievements, the new Configuration and F1 menu, DLSS frame generation, ray tracing, and the fixes.
+  36 files had conflicts; what was resolved how, and what is on or off in VR, is in [UPSTREAMS.md](UPSTREAMS.md).
+- **Off in the headset:** frame generation, ray tracing and its presets, F5's 30 fps cap; the game's Options keep their
+  own screen (the VR page). A "Mods in VR" note on the Mods page.
+- **Tests:** x86_64 build and game code generated again (Beta 1's generator); 40 of the 49 unit test groups pass, and
+  the 9 that don't fail the same way before the merge (they need other libraries or files here); `test_bind_capture`
+  was fixed for Beta 1's console key (below Esc; upstream's own test still said F12). Launch flags table regenerated.
+  The runtime compiles for aarch64 (C sources, zig cross compiler; the C++ UI needs a sysroot). Regression suite:
+  see below. Found on the way: a completed save's achievement rewards (about 17 chests in front of Link) came every
+  test run, because each copies its save afresh, and took multiview from 167 to 122 headset fps
+  (`SAVAGEWIND_NO_ACH_REWARDS=1` now in the test harnesses: 166 fps with achievements on). A player gets them once per
+  save.
+- **`body-walk-stereo` was a flaky test, not a regression:** 6 alternating runs each, main failed it too (one capture
+  at 12.7 %, limit 12). The eyes differ in the tall grass in front of Link, which bends around him half a step apart;
+  his body matches. Now the walking captures' median is held to 12 % and a single capture to 18 % (Link posed in each
+  eye, the bug it guards: every capture 19-34 %, median 22 %, still caught), Link must have walked, and the hour is
+  held at noon (two runs in 14 walked into the evening's shade and passed measuring nothing): 8 runs of 8 pass.
+  `stamina-wheel` took the last picture's box only: a sprint ending on a sunlit slope added its grass to the green
+  (a suite failed); now the median box of the pictures that found the wheel. Full suite after both: 25 of 25. Ray tracing's rows say it is off in VR instead of "your graphics card doesn't
+  support it", and the F1 menu's VRAM estimate counts the two eyes.
+- **Left:** a play test in the Quest 3; the Windows and Steam Frame builds (CI only).
+
+## 2026-11-29 (gear flickering while running, the mouth's disc, VR loading tips)
+
+- **Running, "the weapons or Link's body appear and disappear":** his body is turned to where the head looks, and each
+  model on him (armor, the weapons on his back) gets the same turn when its root is within 0.25 m of one of his bones
+  (vr_skel.c `body_turn_other`). A weapon's root is 0.1-0.33 m from his nearest bone (the shield 0.26, the bow 0.33 with
+  a claymore on his back), and now and then it is placed from his bones a frame behind (the armor's root 4.6 cm off his
+  at fake_xr's ~200 fps: a frame's run, up to 0.2 m at a headset's rate). Against the one line the shield and the bow
+  went in and out of the turn frame to frame, jumping between his body's way and the game's. Now the distance is to a
+  bone where he is, was a frame ago or will be a frame on; a model is on him within 0.25 m as before, or within 0.4 m
+  after 15 frames in a row that near (his own gear always is; an enemy's weapon swung at him is not, and turned about
+  him it would jump), and once on him it stays while within 0.6 m
+  (`SAVAGEWIND_VR_BODY_OTHER_GATE=0`: the old line; the `vr` command's `body_other_left`). Ruled out on the way: the
+  Stereo pair (the left frame's pose in both eyes held, sprinting too), the game's culling (what it culled was never
+  in the eye's view), the actors' job-push skip. `tools/vr/test_vr_body_run.py` (a diagonal sprint and run, with
+  `Weapon_Lsword_037` and `Weapon_Shield_022` equipped by `save_equip.py`, which now equips any weapon or shield):
+  856-1221 frames sprinting and 1223-1289 running left unturned with the old line (two runs), 0 now; suite case `body-run-gear`. With the 100% save's own sword
+  and shield the old line held at fake_xr's frame rate: what the tester saw needs the headset's.
+- **The light-blue circle at the mouth** (the body slots' guide, shown when a hand comes near a slot) is gone; the
+  whistle (both hands at the mouth and both triggers, or both grips) is not. `tools/vr/test_vr_slot_guide.py`: no guide
+  disc reaches fake_xr at the mouth (before: 535 quads), the whistle's d-pad down still comes, the shoulder's disc
+  still shows (the `vr` command's `slot_guide_mask`); suite case `no-mouth-disc`.
+- **VR loading tips:** in VR the game's loading tips (Tips/*.msbt but the game-over ones, in the text language's
+  Pack/Bootup_<language>.pack) are BOTW VR's: 16 tips of the headset's controls and gestures (the Controls guide's),
+  in turn in place of the game's 165, in the game's text language (13 languages, `runtime/ui/vr_tips.mm`; fs.c
+  `vr_tips_patch` rebuilds the message archive at boot, 70 ms, and grows its ResourceSizeTable entry).
+  `SAVAGEWIND_VR_TIPS=0`: the game's. `tools/vr/test_vr_tips.py` reads the patched pack back and takes the first
+  load's screen (Spanish, Japanese, Thai and German looked at); suite case `vr-loading-tips`.
+
+## 2026-11-28 (the stamina wheel covered by the champions' icons)
+
+- **The stamina wheel in first person** went to BetterVR's place (layout -482, +170), under the hearts; a save past the
+  Divine Beasts has the champions' abilities column there, and the wheel sat on Mipha's Grace and its "x1" (a tester's
+  screenshot, in Mono; every mode has it). It now goes at -400, right of the column. New suite case: `stamina-wheel`
+  (`tools/vr/test_vr_stamina.py`: Link sprints and the wheel must be upper left and right of the icons; at -482 it
+  fails). `regress.py` runs the game without sound (`SDL_AUDIO_DRIVER=dummy`): with the headset connected the default
+  output is WiVRn's and the game waited on it at boot.
+
+## 2026-11-28 (the AppImage catalog's test)
+
+- **"Could not find a single window on screen":** the AppImage catalog's test machine has no Vulkan driver, so the app
+  stops at its window and shows its error box - but SDL's X11 box, in the runner's UTF-8 locale, names its window in
+  "UTF-8" text, which the catalog's xdotool (2016) cannot read: it counted no window. Reproduced on a GitHub runner
+  (`.github/workflows/catalog-test.yml`: `WM_NAME(UTF-8)`) and in a container like it; an all-ASCII error box is now
+  shown in the C locale (its name in plain text) and says that no Vulkan driver was found. `tools/linux/test_catalog_window.sh`:
+  26.2's AppImage fails, the new one shows its window in 1 s.
+- **28.1, still "not a single window":** its xdotool now found the box, but the catalog then counts only the windows
+  `xwininfo -tree` lists with a class, and SDL's X11 message box sets no WM_CLASS. With no window of ours yet, a plain
+  one (a window surface: no Vulkan, no GPU) now sits under the box, with SDL's class. Both catalog tests count that
+  way too: 28.1 fails them (as on the catalog), 28.2 passes; with Vulkan (lavapipe) the start screen opens as before.
+- **28.2, "the screenshot shows an error message":** the catalog also reads its screenshot, and ours was the error
+  box. The x86_64 AppImage now carries Mesa's software Vulkan (lavapipe, Ubuntu 22.04's, with LLVM and the libraries
+  it needs: usr/lib/lavapipe, +46 MB); with no Vulkan driver the app starts again on it once (device.c
+  `software_vulkan_retry`: the window or the instance can't be made, or no driver lists a GPU), and the start screen
+  opens with a notice across the top that the game itself needs a driver (`SAVAGEWIND_NO_SOFTWARE_VULKAN=1`: the error
+  box as before). The catalog's runner: the start screen in 1 s on llvmpipe; this PC's RTX 3090 still picked as
+  before. Credited in docs/third-party.md, each package's license in usr/lib/lavapipe/licenses/.
+- **Update information (28.4):** the AppImages carry AppImageUpdate's (`gh-releases-zsync`, `latest-all`: the newest
+  release, pre-releases included, as every one so far) and each release has the `.zsync` next to its AppImage, so
+  AppImageUpdate and the like download only what changed. The app's own updater is unchanged.
+- **CI's i18n check** failed since 26.2: the logs' product line (`rt_product`) read as three menu texts; marked
+  `i18n-skip`.
+- **Names:** the release files are `BOTW-VR-Recomp-<version>-...` without "Linux" (`-x86_64.AppImage`,
+  `-SteamFrame-aarch64.AppImage`, `-Windows.zip`), and the AppImage's desktop file says BOTW VR Recomp: the project's
+  name, as the repository and the README, which the catalog compares.
+
+## 2026-11-27 (a multi-shot bow's other arrows; attacking with "four arms")
+
+- **A Lynel bow's other arrows went where the head looked** (the main one along the bow): they have a shoot step of
+  their own, main+0x92ce7c (the same FirstSpeed / TargetPos / IsShootByPlayer as the main one's, their spread in the
+  target). A new patch site after its direction (`arrow_aim_side`, main+0x92cfbc) gives each the main arrow's turn (the
+  game's aim to the hands'), so the 3-degree spread stays about the bow. Savage Lynel Bow (Weapon_Bow_032), hands at
+  -54 deg, head at 0: before, -0.4 to -4 deg; now all five -49 to -53. `tools/vr/save_equip.py` makes a save with it
+  equipped; `test_vr_bow.py --others 2` checks every arrow; regression case `bow-multishot`.
+- **Attacking, "as if Link had four arms":** a swing also pressed the game's attack, whose animation moved Link's body and
+  shoulders under the arms that follow the controllers. Options > VR > Swings play Link's attack is now off by default,
+  as BetterVR (the swing hits through the weapon's sensor; a new settings key, `vr_swing_anim`, so a saved value is not
+  read inverted). The sleeves and gloves were measured on the arms through the attacks (1088 checks, 0 off: not the
+  cause). `test_vr_attack_arms.py` (`--swing-attack 1`: the negative control); regression case `attack-no-anim`.
+
+- **Walking, "the whole body flickers" (Stereo):** each eye is a game frame half a step apart and both are drawn from the
+  left frame's place, but the right frame animated Link again: his torso, belt and legs were somewhere else in each eye
+  while the arms (the controllers, kept once a pair) matched. The left frame now keeps the bones of Link and of the models
+  on him (armor, weapons) and the right frame of the same pair draws those (vr_skel.c `pair_pose`;
+  `SAVAGEWIND_VR_PAIR_POSE=0` off; the `vr` command's `pair_poses_kept`). `test_vr_body_walk.py` (eyes 0 m apart, looking
+  down, walking): the lower picture differing 19-34% -> 2-9% (the grass and the light; 1.6% standing); regression case
+  `body-walk-stereo`.
+- **A torch's light on one side in one eye and on the other in the other (Stereo):** not a flicker - each eye kept its
+  own light picture after picture (left vs left 0.5%, left vs right 4.7%, standing at Kakariko at night), and with
+  symmetric fields (`SAVAGEWIND_VR_ASYMMETRIC=0`) both eyes were one picture (0.03%). The local lights (vertex shader
+  72cb759a00, one draw a light) make each pixel's view ray from the field in cb3 +0xd0 (tan x, -tan y, centre x, centre
+  y); the game leaves the centre 0, and each eye's field is off-centre, so the light was put on the wrong place of the
+  screen, one way in each eye. exec.c `cbuf_info` gives that block (told by content) the eye's centre, minus its
+  tangents (the sign measured against the symmetric picture). Kakariko at night 2.2-7.6% -> 0.5-1.2% between the eyes,
+  Lurelin 0.6-33% -> 0.4-2.3% (the rest at the picture's edges, by a torch's flame). `SAVAGEWIND_VR_RAY_FIX=0`: as the
+  game has it; the `vr` command's `rays_fixed`; regression case `fire-light-stereo`. Also not the game's random
+  generator (the right frame given the left's numbers, sead::Random::getU32 main+0xeb6e7c: tried, no change, removed).
+- **"With Performance on the climbing test's tree is not there": nothing was missing, the test missed.** Pictures there
+  (fake_xr, four sides, Performance on and off, and with the terrain's distant trees pushed out) show the same tree and
+  rocks, and what Link grips there is a rock face, not the tree. Ten walks with the same head yaw in one run: 2 of 10
+  climbs both with Performance on and off, at the same place; his heading drifts tens of degrees from one `goto` to the
+  next (even with the camera's yaw set), by a different amount each run (timing, so most likely the frame rate, which
+  Performance changes: not measured). The test's eight fixed yaws missed the face in whole runs, more often with
+  Performance on; draw-distance factors (0.67-1.2, the nearer actors kept) only moved that chance, single runs flipping
+  both ways. `test_vr_climb.py` now starts 6 m from the face's tall part and steers: every 0.4 s it turns the yaw by how
+  far his last steps were off the line to the face. On the first try every time: Performance on 4 of 4 (3 through
+  `regress.py`), off 1 of 1, the eye checks hanging and climbing up all passing (steered from the tree, 6 of 6, but that
+  line crossed a ~2 m rock he got on top of before "climbing up"). `climb-eye` runs with Performance on again; the draw
+  distance is unchanged (no fps to measure).
+
+## 2026-11-26 (26.2's tester: cross-eyed hands while moving them, third-person rotation; both reproduced and fixed)
+
+- **Hands crossed while moving (Stereo, first person):** the head was located once a pair (2026-11-24), the
+  controllers every game frame. In a headset the right eye's frame locates them later, and the runtime's prediction for
+  the same display time has moved on with new tracking: moving hands were drawn somewhere else in each eye. fake_xr gave
+  the same pose for the same time, and the hands checks measured a field (tangents to 0.6) the hands 25 cm under the
+  eyes were not in: both hid it. Now the pair's left frame locates the controllers and its right frame draws with
+  them (vr_camera.c `vr_pair_hand`; the `vr` command's `pair_hands_kept`). `test_vr_hands_moving.py` (new; fake_xr's
+  `FAKE_XR_HAND_DRIFT` makes a later location see a later pose, as a runtime): before, the hands 3-12 samples apart
+  between the eyes (up to ~3.4 deg); after, 0. `test_vr_stereo_sync.py --walk` now holds the hands where it measures.
+- **Third-person rotation:** with the head turned, the game hands back our own camera with its at point at another
+  distance; not recognised as ours, it got the head's turn again: the view swung between the game's way plus the
+  head's turn and plus twice it, frame to frame and eye to eye, the right eye taking the doubled one from the pair's
+  anchor. The checks had the head ahead (twice 0 is 0). Ours is now told by the eye and the direction, against the
+  last eight written: the view off "game + head" in 22.3% of the camera updates before, 0 after.
+- **Climbing (P10):** the eye sat 0.38 m over Link's head and 0.32 m back while he hung on the Plateau's tree (the
+  `vr` command's new `eye_above_head` / `eye_from_head_flat`): it was put back from his feet at standing height. Now
+  from his head bone, 0.12 m off the wall: 0.08 m over, 0.10-0.14 m back (`test_vr_climb.py`).
+- **Right A on a wall (Quest layout):** it let go (the game's B, BetterVR's scheme), so "A Take" on an apple dropped
+  Link off the tree; in the Quest layout A stays A while climbing, B lets go (`test_vr_gestures`, 180 checks).
+- **The regression suite** (`tools/vr/regress.py`, TESTING.md): every check that found a bug, run before each release.
+
 ## 2026-11-26 (Options > VR > Performance; a few minutes a mode; the 25.9 tester's report checked)
 
 `tools/vr/bench/quick.py`: one boot a mode (~2 min, fake_xr, the eyes 0 m apart): headset fps, both eyes at two yaws,

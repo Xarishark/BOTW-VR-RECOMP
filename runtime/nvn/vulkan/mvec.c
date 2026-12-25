@@ -45,6 +45,7 @@
 #include "record.h"
 
 #define MVEC_SLOTS 5
+#define EYE_CLIP 256  // (the slot's start kept for mvec_set_eye_clip's matrix: an offset alignment's worth)
 #define HIST_START (2ull << 20)  // (the Great Plateau uses ~0.3 MB a frame; a fuller frame grows it, losing one frame's motion)
 #define DEDUPE 8192  // copies of one (address, size, generation) shared within a frame
 #define INDEX 32768  // (key, ordinal) -> record of the previous frame; key -> draws so far in the current frame
@@ -98,6 +99,7 @@ static struct {  // since the last log line
     uint64_t masked;  // blended effects drawn into the reactive mask
     uint64_t loose;   // matched by shaders and vertex buffers (prev_match_loose)
     uint64_t still;   // matched draws whose inputs did not change (mvec_still)
+    uint64_t drawn;   // matched draws that moved but whose vertex shader samples a texture the GPU draws (w_draw)
     uint64_t frames, draws, matched, repeated, unmatched, dropped, cb_bytes, inst_bytes, copied, dedupe_hits, max_used, motion,
         cameras;    // frames with a valid camera (camera_finish)
 } mstat;
@@ -276,12 +278,12 @@ static void log_stats(uint64_t frame) {
     if (every <= 0 || ++mstat.frames < (uint64_t)every) return;
     double f = (double)mstat.frames;
     LOG("[mvec] frame %llu: %.0f scene draws a frame, matched %.1f%% (%.0f with a repeated key, %.1f%% drawn with motion), "
-        "unmatched %.0f, %.0f matched without their index buffer, %.0f still, "
+        "unmatched %.0f, %.0f matched without their index buffer, %.0f still, %.0f moved but read a drawn texture, "
         "not recorded %.0f; inputs %.0f KB constants + %.0f KB instance data a frame, %.0f KB copied (%.0f copies "
         "shared); history slot at most %.1f MB used of %.1f; camera found in %.0f%% of the frames; %.1f effects a frame in "
         "the reactive mask\n",
         (unsigned long long)frame, mstat.draws / f, mstat.draws ? 100.0 * mstat.matched / mstat.draws : 0.0, mstat.repeated / f,
-        mstat.draws ? 100.0 * mstat.motion / mstat.draws : 0.0, mstat.unmatched / f, mstat.loose / f, mstat.still / f, mstat.dropped / f, mstat.cb_bytes / f / 1024, mstat.inst_bytes / f / 1024, mstat.copied / f / 1024,
+        mstat.draws ? 100.0 * mstat.motion / mstat.draws : 0.0, mstat.unmatched / f, mstat.loose / f, mstat.still / f, mstat.drawn / f, mstat.dropped / f, mstat.cb_bytes / f / 1024, mstat.inst_bytes / f / 1024, mstat.copied / f / 1024,
         mstat.dedupe_hits / f, mstat.max_used / 1048576.0, cur >= 0 ? slots[cur].cap / 1048576.0 : 0.0,
         100.0 * mstat.cameras / f, mstat.masked / f);
     for (int g = 0; g < 2; g++)
@@ -504,7 +506,10 @@ static void frame_begin(uint64_t frame) {
     Slot *s = &slots[cur];
     vk_wait_seq(s->seq);  // (MVEC_SLOTS frames ago: long done in practice)
     if (!s->buf || s->grow > s->cap) slot_alloc(s, s->grow > HIST_START ? s->grow : HIST_START);
-    s->used = 0;
+    // (multiview) the slot's first EYE_CLIP bytes: the frame's left clip space -> right clip space (mvec_set_eye_clip),
+    // which the next frame's right eye reads its previous position through (translate.c); zero until it is set
+    memset(s->ptr, 0, 64);
+    s->used = EYE_CLIP;
     s->nrec = 0;
     s->full = false;
     s->frame = frame;
@@ -520,6 +525,11 @@ static void frame_begin(uint64_t frame) {
         int back = (int)((frame - 2) % MVEC_SLOTS);
         prev = frame >= 2 && slots[back].frame == frame - 2 && slots[back].eye == s->eye ? back : -1;
     }
+    // Multiview: one game frame a pair of presents (one an eye), its draws at the first: the frame before is the last
+    // one drawn, two presents back. Until 2026-12-18 it was looked for one back, where nothing is drawn: no draw ever
+    // had a match, so TAA (Performance off) had the camera's motion alone - whatever moved smeared
+    extern bool vk_mv_on(void);
+    if (s->eye < 0 && prev < 0 && last >= 0 && slots[last].frame + 2 == frame && vk_mv_on()) prev = last;
 #else
     s->eye = -1;
 #endif
@@ -857,6 +867,15 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
     static int still = -1;  // SAVAGEWIND_MVEC_STILL=0: (testing) every matched draw runs its vertex shader twice
     if (still < 0) still = !getenv("SAVAGEWIND_MVEC_STILL") || atoi(getenv("SAVAGEWIND_MVEC_STILL")) != 0;
     if (still && p->hash == r->hash) { mstat.still++; return; }
+    // Its vertex shader samples a texture the GPU draws into: run again on the previous frame's inputs, it still reads
+    // this frame's texels. BOTW's grass is drawn so: while Link ran, its vectors went wrong over half the screen every
+    // 10th frame (150 px and more, blades taking other blades' places) and were a few pixels off between those, and
+    // DLSS threw its history away there (the grass shimmering while running; RTX 5070 Ti, 1440p DLAA, 2026-11-22).
+    // The camera's motion instead: the grass stands, but for its sway. Trees and cloth, whose vertex textures are the
+    // game's own, keep theirs. SAVAGEWIND_MVEC_DRAWN=0: (testing) such draws keep their own motion.
+    static int drawn = -1;
+    if (drawn < 0) drawn = !getenv("SAVAGEWIND_MVEC_DRAWN") || atoi(getenv("SAVAGEWIND_MVEC_DRAWN")) != 0;
+    if ((d->h.flags & MVEC_DRAWN_TEXTURE) && drawn) { mstat.drawn++; return; }
     for (int k = 0; k < r->ncb; k++) {
         int j = -1;
         for (int m = 0; m < p->ncb; m++) if (p->cb_slot[m] == r->cb_slot[k]) j = m;
@@ -874,6 +893,12 @@ full:
 }
 
 void mvec_masked(void) { mstat.masked++; }
+
+// (T, VR multiview) the frame being recorded's left clip space -> right clip space, row-major (exec.c, at the scene's
+// composite): the next frame's motion programs take the right eye's previous position from the left one's with it
+void mvec_set_eye_clip(const float m[16]) {
+    if (cur >= 0 && slots[cur].ptr) memcpy(slots[cur].ptr, m, 64);
+}
 
 VkDescriptorBufferInfo mvec_history_info(void) {
     int i = prev >= 0 ? prev : cur;

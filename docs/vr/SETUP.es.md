@@ -11,13 +11,13 @@ juego) con un modo PC-VR por OpenXR: estéreo, head tracking 6DOF, HUD flotante,
 En [Releases](https://github.com/guideahon/BOTW-VR-RECOMP/releases) hay builds listos, sin código del juego adentro (se
 arma en tu PC desde tus propios archivos la primera vez, como hace Savage Wind):
 
-- **Windows**: `BOTW-VR-<versión>-Windows.zip`. Descomprimilo en una carpeta donde puedas escribir, abrí
+- **Windows**: `BOTW-VR-Recomp-<versión>-Windows.zip`. Descomprimilo en una carpeta donde puedas escribir, abrí
   `Savage Wind VR.exe`, elegí tu juego extraído (`exefs/` y `romfs/`, paso 2) y dejalo prepararse. Todos los ejecutables
   del paquete VR inician en VR de forma predeterminada (`SAVAGEWIND_VR=0` inicia en plano).
-- **Linux PC** (x86-64): `BOTW-VR-<versión>-Linux-x86_64.AppImage`. Dale `chmod +x` y ejecutalo; arranca en VR
+- **Linux PC** (x86-64): `BOTW-VR-Recomp-<versión>-x86_64.AppImage`. Dale `chmod +x` y ejecutalo; arranca en VR
   (`SAVAGEWIND_VR=0` para jugar en plano). Necesita un runtime OpenXR: SteamVR, Monado o WiVRn
   ([docs/linux.md](../linux.md)).
-- **Steam Frame** (Linux ARM64, experimental): `BOTW-VR-<versión>-Linux-SteamFrame-aarch64.AppImage`.
+- **Steam Frame** (Linux ARM64, experimental): `BOTW-VR-Recomp-<versión>-SteamFrame-aarch64.AppImage`.
   Dale `chmod +x` y ejecutalo. La configuración y el juego todavía necesitan pruebas en el visor.
 
 Después andá al paso 5. Compilar desde el código fuente son los pasos 3 y 4.
@@ -98,7 +98,7 @@ make test-vr      # opcional: tests VR, sin juego ni visor
    fijar). Sin visor o runtime el juego corre plano y `savagewind.log` dice por qué (líneas `[vr]`).
 
 Recomendado en Quest 3: 72 u 80 Hz en Virtual Desktop, Opciones > VR > Resolución de los ojos 1440. Opciones > VR >
-Renderizado (también en Savage Wind Configuration) elige cómo se dibujan los ojos, al reiniciar: **Automático** (por defecto: Estéreo por ahora), **Estéreo** (un cuadro del juego por ojo, el más probado), **Multiview** (con Opciones > VR > Funciones experimentales encendido: los dos ojos en una pasada, ~1,5 veces los fps en una PC rápida, pero experimental: en el visor se vieron humo, parte del suelo y el marcador de un enemigo en un solo ojo) o **Mono** (una imagen centrada para los dos ojos, sin profundidad 3D: para quienes ven con un solo ojo, o por velocidad; nunca se elige solo). Si algo se ve distinto entre los ojos, probá Estéreo y
+Renderizado (también en Savage Wind Configuration) elige cómo se dibujan los ojos, al reiniciar: **Automático** (por defecto: Multiview si el controlador gráfico lo tiene y el Escalado de Video está apagado, si no Estéreo), **Estéreo** (un cuadro del juego por ojo, el más compatible; las luces que titilan pueden verse distintas en cada ojo), **Multiview** (los dos ojos en una pasada desde un cuadro del juego, ~1,35 veces los fps de Estéreo) o **Mono** (una imagen centrada para los dos ojos, sin profundidad 3D: para quienes ven con un solo ojo, o por velocidad; nunca se elige solo). Si algo se ve distinto entre los ojos, probá Estéreo y
 avisá. Todas las opciones
 de VR están en Opciones > VR del juego; Opciones > VR > Guía de controles muestra los botones y gestos. Qué hace cada
 feature y cuánto está probada: [FEATURES.es.md](FEATURES.es.md); las opciones en detalle (en inglés):

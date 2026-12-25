@@ -59,11 +59,14 @@ typedef struct {
 } Command;
 
 static const Command k_commands[] = {
-    {"setup", "install build", "setup [<folder>] [--json]", "set the game files up and build the game code",
+    {"setup", "install build", "setup [<folder> | <file.nup>] [--to <folder>] [--json]", "set the game files up and build the game code",
      "Sets the game files up from <folder>: the extracted exefs/ and romfs/ (the 1.9.0 update applied), and the DLC's\n"
      "RomFS folders if you have them. It checks them, copies them, builds the game code and, when that option is on,\n"
-     "precompiles the shaders, as Set up game files does. With no folder, builds the game code again from the copy\n"
+     "precompiles the shaders, as Set up game files does. <file.nup>: a NUP file with the same in it, with no DLC or\n"
+     "with both. With no folder, builds the game code again from the copy\n"
      "already set up. Ctrl+C stops it; the next setup starts over.\n"
+     "--to <folder>: keeps the game files in a folder of Savage Wind's own inside that one, on another disk for example\n"
+     "(the data root: back to extracted/ in it). With no <folder>, moves the copy already set up there.\n"
      "--json: progress and the result as JSON lines (stage: copy / build / shaders; done / total bytes when copying).\n"
      "Exit status 0: the game files are ready. 130: stopped.", false},
     {"run", "play", "run [--profile <name>]", "start the game",
@@ -164,7 +167,8 @@ int cli_help(const char *topic) {
            "With no command, Savage Wind starts as usual: the game when it's set up, the start screen when not.\n\n");
     for (int i = 0; i < N_COMMANDS; i++) printf("  %-20s %s\n", k_commands[i].name, k_commands[i].summary);
     printf("\nsavagewind help <command> says more. --json (where a command has it) is for launchers: JSON on stdout.\n"
-           "A first argument that isn't a command is the game files folder, as before; --play, --config and the\n"
+           "A first argument that isn't a command is the game files folder, as before; --play (--skip-launcher / "
+           "--no-launcher), --config and the\n"
            "other flags work as they always have.\n");
     return 0;
 }
@@ -687,7 +691,7 @@ static int cmd_saves(int argc, char **argv) {
 static int cmd_paths(int argc, char **argv) {
     bool json = cli_has(argc, argv, "--json");
     char game[1100], settings[1100], flags[1100] = "", save[1024], saves[1100], backups[1100], cache[1100];
-    absolute("extracted", game, sizeof game);
+    absolute(rt_game_dir(), game, sizeof game);
     absolute(settings_file(), settings, sizeof settings);
     launch_flags_path(flags, sizeof flags);
     sp_active_save_dir(NULL, save, sizeof save);
@@ -715,6 +719,11 @@ static int cmd_shaders(int argc, char **argv) {
     }
     int count = 0;
     char date[32] = "";
+#ifndef SW_METAL
+    // (the status is read against the device: its translation variant, and the GPU and driver the libraries were made
+    // for. Without one every precompilation read as outdated.)
+    { extern bool ui_window_init_cli(void); ui_window_init_cli(); }
+#endif
     int st = shader_precompile_status(&count, date, sizeof date);
     const char *state = st == 1 ? "done" : st == 2 ? "outdated" : "never";
     if (json) fprintf(cli_out, "{\"available\":true,\"state\":\"%s\",\"shaders\":%d,\"date\":\"%s\"}\n", state, count, date);
@@ -747,8 +756,16 @@ static int cmd_update(int argc, char **argv) {
         fprintf(cli_out, ",\"message\":");
         cli_json_str(cli_out, message);
         fprintf(cli_out, "}\n");
-    } else if (s == UPDATE_AVAILABLE) fprintf(cli_out, "Savage Wind %s is out. Savage Wind Configuration installs it.\n", version);
+    }
+#ifdef SW_VR
+    else if (s == UPDATE_AVAILABLE)
+        fprintf(cli_out, "BOTW VR %s is out: https://github.com/guideahon/BOTW-VR-RECOMP/releases/tag/vr-%s%s\n", version, version,
+                update_applies_here() ? " (Savage Wind Configuration's Update installs it)" : "");
+    else if (s == UPDATE_CURRENT) fprintf(cli_out, "BOTW VR is up to date.\n");
+#else
+    else if (s == UPDATE_AVAILABLE) fprintf(cli_out, "Savage Wind %s is out. Savage Wind Configuration installs it.\n", version);
     else if (s == UPDATE_CURRENT) fprintf(cli_out, "Savage Wind is up to date.\n");
+#endif
     else fprintf(cli_out, "Couldn't check for updates%s%s\n", message[0] ? ": " : ".", message);
     return checked ? 0 : 1;
 }

@@ -172,6 +172,7 @@ static struct {
     uint64_t body_frame;     // (k.frames after the Link calc that made it)
     float body_pre[160][3];  // his bones' places before the turn (what hangs from him is near one of them)
     int body_npre;
+    vr_vec3 body_step;       // his root's move since the last frame's (a frame's run: what hangs from him may lag it)
     uint64_t frames;
     // the weapons in his hands: each hand's Weapon_ bone before and after the arms' turns, the change between them
     // (carried to the weapon models hanging there), and what each hand holds, from the weapon models found there
@@ -188,7 +189,18 @@ static struct {
     vr_vec3 head_w;          // his head bone, as animated (world), and the frame it was
     uint64_t head_frame;
     uint64_t carried_model;  // the lifted object's model moved to the hands (carried_in_hands)
+    // (a check) Link's wrists as drawn this frame, and how far his armor's wrists (sleeves, gloves) end up from them
+    vr_vec3 wrist_final[2];
+    uint64_t wrist_final_frame;
+    float armor_off, armor_off_max;   // (m: the last and the largest since asked)
+    uint64_t armor_checks, armor_off_n;   // (armor arm calcs; those more than 3 cm off)
 } k = {.hide = -1, .arms = -1};
+
+// the `vr` command: how far the armor's wrists were from Link's (the largest since the last call), and how often
+void vr_skel_armor_off(float *last, float *max, uint64_t *checks, uint64_t *off) {
+    *last = k.armor_off, *max = k.armor_off_max, *checks = k.armor_checks, *off = k.armor_off_n;
+    k.armor_off_max = 0;
+}
 
 enum { VR_SKEL_NONE, VR_SKEL_MELEE, VR_SKEL_BOW, VR_SKEL_SHIELD, VR_SKEL_OTHER };
 
@@ -214,6 +226,13 @@ bool vr_skel_facing(float *yaw) {
     if (!t || plat_now_ns() - t > 500000000ull) return false;
     uint32_t b = atomic_load_explicit(&face_bits, memory_order_relaxed);
     memcpy(yaw, &b, 4);
+    return true;
+}
+
+// Link's head bone in the world as last animated (the `vr` command: how far the eye is from it); false when not seen
+bool vr_skel_head_world(float out[3]) {
+    if (!k.head_frame || k.head_frame + 30 < k.frames) return false;
+    out[0] = k.head_w.x, out[1] = k.head_w.y, out[2] = k.head_w.z;
     return true;
 }
 
@@ -610,21 +629,83 @@ static void body_turn(uint64_t world, const skel_info *s, bool arms, const doubl
     k.body_pivot = vr_v3((float)lp[0], r[13], (float)lp[2]);
     k.body_ok = true;
     k.body_turned = d;
+    {
+        vr_vec3 root = vr_bm_pos(r);
+        k.body_step = k.body_npre && k.body_frame == k.frames
+                          ? vr_v3_sub(root, vr_v3(k.body_pre[0][0], k.body_pre[0][1], k.body_pre[0][2])) : vr_v3(0, 0, 0);
+        if (vr_v3_len(k.body_step) > 2.0f) k.body_step = vr_v3(0, 0, 0);   // (a warp, a cut: not a step)
+    }
     k.body_frame = k.frames + 1;
     k.body_npre = s->n < 160 ? s->n : 160;
     for (int i = 0; i < k.body_npre; i++) memcpy(k.body_pre[i], bone_m(world, i) + 12, sizeof k.body_pre[i]);
     for (int i = 0; i < s->n; i++) vr_bm_turn(bone_m(world, i), k.body_q, k.body_pivot, k.body_pivot);
 }
 
-// the same turn on a model that hangs from him (an armor piece, a weapon on his back): its root on one of his bones
-// as the game placed them (within 25 cm: a frame's run), not another's weapon passing near him
-static void body_turn_other(uint64_t world, uint64_t skel) {
+// the same turn on a model that hangs from him (an armor piece, a weapon on his back): its root near one of his bones
+// as the game placed them, not another's weapon passing near him. Running, it flickered (2026-11-29: "cuando corro a
+// veces aparecen y desaparecen las armas o el cuerpo de link"): a weapon's root is 0.1-0.33 m from his nearest bone
+// (a shield on his back 0.26, a bow 0.33 with a claymore there too), and what hangs from him is placed from his bones a
+// frame behind or ahead now and then - a frame's run, up to 0.2 m at a headset's rate. Against one 0.25 m line the
+// model went in and out of the turn frame to frame, jumping between his body's way and the game's (by as much as the
+// body is turned: the head away from the run, a diagonal stick). Now the distance is to a bone where he is, was a frame
+// ago or will be a frame on; a model is on him within 0.25 m as before, or within 0.4 m once it has been that near for
+// 15 frames in a row (his own gear always is; an enemy's weapon swung at him is not, and turned about him it would
+// jump), and once on him it stays on while within 0.6 m (tools/vr/test_vr_body_run.py: the models
+// on him left unturned while his body was turned, with Weapon_Lsword_037 and Weapon_Shield_022 on his back: 856-1221
+// frames sprinting and 1223-1289 running -> 0; the `vr` command's body_other_left).
+// SAVAGEWIND_VR_BODY_OTHER_GATE=0: the one 0.25 m line, as before
+static struct { uint64_t world, frame, near_frame; int near; } on_him[16];   // (frame: last on him; near: frames in a row within 0.4 m)
+static uint64_t other_left;
+uint64_t vr_body_other_left(void) { return other_left; }
+
+static float near_him(vr_vec3 p) {
+    float best = 1e9f;
+    for (int s = -1; s <= 1; s++) {
+        vr_vec3 q = vr_v3_sub(p, vr_v3_scale(k.body_step, (float)s));
+        for (int i = 0; i < k.body_npre; i++) {
+            float dx = q.x - k.body_pre[i][0], dy = q.y - k.body_pre[i][1], dz = q.z - k.body_pre[i][2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) best = d2;
+        }
+    }
+    return sqrtf(best);
+}
+
+static void body_turn_other(uint64_t world, uint64_t skel, const char *name) {
     if (!k.body_ok || k.body_frame + 2 < k.frames) return;
+    static int gate = -1;
+    if (gate < 0) gate = !(getenv("SAVAGEWIND_VR_BODY_OTHER_GATE") && *getenv("SAVAGEWIND_VR_BODY_OTHER_GATE") == '0');
     vr_vec3 p = vr_bm_pos(bone_m(world, 0));
-    bool on = false;
-    for (int i = 0; i < k.body_npre && !on; i++) {
-        float dx = p.x - k.body_pre[i][0], dy = p.y - k.body_pre[i][1], dz = p.z - k.body_pre[i][2];
-        on = dx * dx + dy * dy + dz * dz < 0.25f * 0.25f;
+    int at = -1, free_at = -1, old_at = 0;
+    for (int i = 0; i < 16; i++) {
+        if (on_him[i].world == world) at = i;
+        if (!on_him[i].world && free_at < 0) free_at = i;
+        if (on_him[i].near_frame < on_him[old_at].near_frame) old_at = i;
+    }
+    float d = near_him(p);
+    if (gate && d < 0.4f) {   // (frames in a row this near)
+        if (at < 0) at = free_at >= 0 ? free_at : old_at, on_him[at] = (typeof(on_him[0])){world, 0, 0, 0};
+        if (on_him[at].near_frame != k.frames)
+            on_him[at].near = on_him[at].near_frame + 1 >= k.frames ? on_him[at].near + 1 : 1, on_him[at].near_frame = k.frames;
+    }
+    bool stuck = gate && at >= 0 && on_him[at].frame && on_him[at].frame + 30 >= k.frames;
+    bool on = gate ? d < 0.25f || (d < 0.4f && at >= 0 && on_him[at].near >= 15) || (stuck && d < 0.6f) : false;
+    if (!gate) {   // (as before: this frame's bones only, 0.25 m)
+        for (int i = 0; i < k.body_npre && !on; i++) {
+            float dx = p.x - k.body_pre[i][0], dy = p.y - k.body_pre[i][1], dz = p.z - k.body_pre[i][2];
+            on = dx * dx + dy * dy + dz * dz < 0.25f * 0.25f;
+        }
+    }
+    if (on && gate && at >= 0) on_him[at].frame = k.frames;
+    // (the `vr` command: a model near him left unturned while his body was turned - what flickered)
+    if (!on && d < 0.6f && fabsf(k.body_turned) > 0.05f) other_left++;
+    {   // (debugging) SAVAGEWIND_VR_TRACE_LINK=1: how near the model's root came to his bones
+        static int tr = -1;
+        if (tr < 0) tr = getenv("SAVAGEWIND_VR_TRACE_LINK") && *getenv("SAVAGEWIND_VR_TRACE_LINK") == '1';
+        if (tr)
+            LOG("[vr-link] turn-other %s %llx frame %llu nearest %.3f m %s (turn %.1f deg)\n", name,
+                (unsigned long long)world, (unsigned long long)k.frames, d, on ? "turned" : "LEFT",
+                k.body_turned * 57.29578f);
     }
     if (!on) return;
     int nb = bone_count(skel);
@@ -636,7 +717,238 @@ static void hide_head(uint64_t world, const skel_info *s, bool every) {
         if (every || (s->part[i] & 0x07) == PART_HEAD) squeeze(bone_m(world, i));
 }
 
+// B08, the head hidden from the eyes but not from the sun (BetterVR's HeadVisibility: the head's materials out of the
+// camera's passes, its shadow kept). Squeezing the head's bones (hide_head) took its shadow away too. The model unit
+// (the object vr_skel_calc gets: vtable, the FMDL at +0xe0) holds its draw shapes: the count at +0x10, the array at
+// +0x20; a shape's material wrapper at +0x28 points (+0x10) at its FMAT, whose name is at FMAT+0x10 (a 2-byte length
+// first). Several shapes may share a material (the hair's 4 shapes, 2 materials), in the order the shapes first name
+// them. The unit's +0x58 points at its materials' view options: 12 bytes per material and view, two views (material k's
+// at 24 k and 24 k + 12); byte 0 is 0x09, and its bit 0 in view 0 puts the material in the camera's passes - cleared,
+// the head is drawn in neither eye while the sun's pass still has it, so Link's shadow keeps his head (2026-12-15, one
+// byte at a time in the field at noon, live through `mem write`; bit 3, or view 1's, changed nothing).
+// Before, a shape's bytes at +0x30 and +0x33 were zeroed: +0x33 also takes the shape out of the shadow (the head's
+// shadow lost), +0x30 alone leaves the head's outline under the eye (the camera's depth pass still has it).
+// SAVAGEWIND_VR_HEAD_SWITCHES: 4 (the default) the view option, 1 +0x30, 2 +0x33, 3 both, 0 nothing (to probe).
+// Link's own: the face, the head (the hair), the eyeballs and the eyelashes; a head armor's: every material but the
+// belt's pouches (Armor_Default_Extra_ models carry them with the hair). Put back when the head is shown again.
+// SAVAGEWIND_VR_HEAD_SHADOW=0: the bones squeezed, as before. SAVAGEWIND_VR_TRACE_HEAD: the bytes changed, logged.
+#define HEAD_UNITS 8
+#define HEAD_BYTES 32
+static struct {
+    uint64_t unit, vo, addr[HEAD_BYTES];   // (each byte changed, once even when shapes share it; vo: the unit's +0x58)
+    uint8_t orig[HEAD_BYTES], mask[HEAD_BYTES];
+    int n;
+    bool hidden;
+} head_units[HEAD_UNITS];
+static uint64_t head_shapes_hidden;
+
+static const char *shape_material(uint64_t shape) {
+    uint64_t fm = rd64(rd64(shape + 0x28) + 0x10);
+    if (!GUEST_OK(fm) || memcmp((const void *)(uintptr_t)fm, "FMAT", 4)) return NULL;
+    uint64_t str = rd64(fm + 0x10);
+    return GUEST_OK(str) ? (const char *)(uintptr_t)(str + 2) : NULL;
+}
+static bool head_material(const char *m) {
+    return !strcmp(m, "Mt_Face") || !strcmp(m, "Mt_Head") || !strcmp(m, "Mt_Eyeball_L") || !strcmp(m, "Mt_Eyeball_R") ||
+           !strcmp(m, "Mt_Eyelashes");
+}
+// (tests) the `vr head` command: -1 as configured, 0 the head shown, 1 its materials out of the views (the default),
+// 2 its bones squeezed - switched live, so a test compares them seconds apart in one boot (the grass's sway between
+// boots moved the shadows more than a head does)
+int vr_head_mode = -1;
+static void head_by_materials_restore(uint64_t unit);
+static int head_method(void) {
+    static int which = -1;
+    if (which < 0) which = getenv("SAVAGEWIND_VR_HEAD_SWITCHES") ? atoi(getenv("SAVAGEWIND_VR_HEAD_SWITCHES")) : 4;
+    return which;
+}
+// remember the byte at a (its bits in mask cleared now, put back later), once per unit
+static void head_clear(int slot, uint64_t a, uint8_t mask, const char *m) {
+    if (!GUEST_OK(a) || !mask) return;
+    uint8_t *b = (uint8_t *)(uintptr_t)a;
+    int j = 0;
+    while (j < head_units[slot].n && head_units[slot].addr[j] != a) j++;
+    if (j == head_units[slot].n) {   // (first time: what the game had, to put back)
+        if (j >= HEAD_BYTES) return;
+        head_units[slot].addr[j] = a, head_units[slot].orig[j] = *b, head_units[slot].mask[j] = mask;
+        head_units[slot].n++;
+        static int trace = -1;
+        if (trace < 0) trace = getenv("SAVAGEWIND_VR_TRACE_HEAD") != NULL;
+        if (trace) LOG("[vr-head] unit %llx %s: byte %llx %02x, bits %02x cleared\n", (unsigned long long)head_units[slot].unit,
+                       m, (unsigned long long)a, *b, mask);
+    }
+    if (*b & mask) *b &= (uint8_t)~mask, head_shapes_hidden++;
+}
+// true when the unit's head shapes were found (hidden or shown again as asked)
+static bool head_by_materials(uint64_t unit, bool hide, bool every) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("SAVAGEWIND_VR_HEAD_SHADOW") && *getenv("SAVAGEWIND_VR_HEAD_SHADOW") == '0');
+    bool use = vr_head_mode >= 0 ? vr_head_mode == 1 : on;
+    if (!GUEST_OK(unit)) return false;
+    if (!use) {   // (squeezing, or shown by `vr head`: what this switched off goes back; before, only when hiding,
+        head_by_materials_restore(unit);   // so `vr head shown` left the head hidden, 2026-12-15)
+        return false;
+    }
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < HEAD_UNITS; i++) {
+        if (head_units[i].unit == unit) slot = i;
+        else if (!head_units[i].unit && free_slot < 0) free_slot = i;
+    }
+    if (!hide) {   // (shown again: what was switched off, back as it was)
+        if (slot < 0 || !head_units[slot].hidden) return slot >= 0;
+        head_by_materials_restore(unit);
+        return true;
+    }
+    uint32_t n = *(const uint16_t *)(uintptr_t)(unit + 0x10);
+    uint64_t arr = rd64(unit + 0x20), vo = rd64(unit + 0x58);
+    if (!n || n > 64 || !GUEST_OK(arr)) return false;
+    if (slot >= 0 && head_units[slot].vo != vo) {   // (the unit freed and made again at the same place: start afresh)
+        memset(&head_units[slot], 0, sizeof head_units[slot]);
+        head_units[slot].unit = unit, head_units[slot].vo = vo;
+    }
+    if (slot < 0) {
+        if (free_slot < 0) free_slot = (int)(head_shapes_hidden % HEAD_UNITS);   // (full: the oldest one, roughly)
+        slot = free_slot;
+        memset(&head_units[slot], 0, sizeof head_units[slot]);
+        head_units[slot].unit = unit, head_units[slot].vo = vo;
+    }
+    const char *mats[64];
+    uint32_t nmat = 0;
+    int found = 0, method = head_method();
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t sh = rd64(arr + 8ull * i);
+        const char *m = GUEST_OK(sh) ? shape_material(sh) : NULL;
+        if (!m) continue;
+        uint32_t k = 0;   // (the material's index: the order the shapes first name them)
+        while (k < nmat && strcmp(mats[k], m)) k++;
+        if (k == nmat) mats[nmat++] = m;
+        if (every ? !strncmp(m, "Mt_Pouch", 8) : !head_material(m)) continue;
+        found++;
+        if (method & 4) head_clear(slot, GUEST_OK(vo) ? vo + 24ull * k : 0, 0x01, m);
+        if (method & 1) head_clear(slot, sh + 0x30, 0xff, m);
+        if (method & 2) head_clear(slot, sh + 0x33, 0xff, m);
+    }
+    head_units[slot].hidden = found > 0;
+    return found > 0;
+}
+uint64_t vr_head_shapes_hidden(void) { return head_shapes_hidden; }
+static void head_by_materials_restore(uint64_t unit) {
+    for (int slot = 0; slot < HEAD_UNITS; slot++) {
+        if (head_units[slot].unit != unit || !head_units[slot].hidden) continue;
+        head_units[slot].hidden = false;
+        if (getenv("SAVAGEWIND_VR_TRACE_HEAD"))
+            LOG("[vr-head] unit %llx put back (%d bytes; +0x58 %s)\n", (unsigned long long)unit, head_units[slot].n,
+                rd64(unit + 0x58) == head_units[slot].vo ? "the same" : "changed");
+        if (rd64(unit + 0x58) != head_units[slot].vo) {   // (the unit freed and made again: its bytes are not ours)
+            head_units[slot].unit = 0;
+            continue;
+        }
+        for (int j = 0; j < head_units[slot].n; j++) {
+            uint8_t *b = (uint8_t *)(uintptr_t)head_units[slot].addr[j];
+            if (!GUEST_OK(head_units[slot].addr[j])) continue;
+            *b = (uint8_t)((*b & ~head_units[slot].mask[j]) | (head_units[slot].orig[j] & head_units[slot].mask[j]));
+        }
+        head_units[slot].hidden = false;
+    }
+}
+
+static void skel_calc(uint64_t model);
+static int pair_pose(uint64_t model);
+static void trace_model(uint64_t model, int pp);
 void vr_skel_calc(uint64_t model) {
+    skel_calc(model);
+    int pp = pair_pose(model);
+    trace_model(model, pp);
+}
+
+// Stereo: Link the same in both eyes. A pair's two eyes are two game frames half a step apart, both drawn from the
+// left frame's place (vr_camera.c, the pair's anchor), and the right frame animated him again: walking, his body, belt
+// and legs were somewhere else in each eye, while the arms (the controllers, kept once a pair) matched - "extreme
+// jitter when the character walks, the whole body flickers" (2026-11-27; tools/vr/test_vr_body_walk.py: 18-28% of the
+// lower picture differing between the eyes, 2% standing). The left frame keeps the bones of Link and of the models on
+// him (armor, weapons) as they are drawn; the right frame of the same pair draws those. SAVAGEWIND_VR_PAIR_POSE=0: off
+// (also off with SAVAGEWIND_VR_PAIR_ANCHOR=0, each eye its own place)
+#define PAIR_MODELS 32
+static struct { uint64_t model, pair; int n; float (*m)[16]; } pair_models[PAIR_MODELS];
+static uint64_t pair_poses_kept;
+uint64_t vr_pair_poses_kept(void) { return pair_poses_kept; }
+
+static int pair_pose(uint64_t model) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SAVAGEWIND_VR_PAIR_POSE"), *a = getenv("SAVAGEWIND_VR_PAIR_ANCHOR");
+        on = !(e && *e == '0') && !(a && *a == '0');
+        if (!on) LOG("[vr] stereo: Link animated in each eye's own frame (SAVAGEWIND_VR_PAIR_POSE=0)\n");
+    }
+    extern int vr_frame_eye_peek(uint64_t *pair);   // (vr_camera.c)
+    uint64_t pair;
+    int eye;
+    if (!on || !vr_world_view() || (eye = vr_frame_eye_peek(&pair)) < 0) return 0;
+    uint64_t skel = rd64(model + 0x118);
+    if (!GUEST_OK(skel)) return 0;
+    uint64_t world = rd64(skel + 0x20);
+    if (!GUEST_OK(world)) return 0;
+    int n = bone_count(skel);
+    if (!n) return 0;
+    if (model != k.model) {   // (one on Link: an armor piece or a weapon, within reach of him)
+        const char *name = fmdl_name(rd64(model + 0xe0));
+        if (!name || (strncmp(name, "Armor_", 6) && strncmp(name, "Weapon_", 7))) return 0;
+        double lp[3];
+        if (!control_cell_get(&control_cell_player_pos, lp)) return 0;
+        const float *r = bone_m(world, 0);
+        float dx = r[12] - (float)lp[0], dy = r[13] - (float)lp[1], dz = r[14] - (float)lp[2];
+        if (dx * dx + dy * dy + dz * dz > 9.0f) return -2;
+    }
+    int at = -1, free_at = -1, old_at = 0;
+    for (int i = 0; i < PAIR_MODELS; i++) {
+        if (pair_models[i].model == model) { at = i; break; }
+        if (!pair_models[i].model && free_at < 0) free_at = i;
+        if (pair_models[i].pair < pair_models[old_at].pair) old_at = i;
+    }
+    if (eye == 0) {
+        if (at < 0) at = free_at >= 0 ? free_at : old_at;
+        if (pair_models[at].n < n) free(pair_models[at].m), pair_models[at].m = malloc(sizeof(float[16]) * (size_t)n);
+        if (!pair_models[at].m) { pair_models[at].model = 0, pair_models[at].n = 0; return 0; }
+        pair_models[at].model = model, pair_models[at].pair = pair;
+        if (pair_models[at].n < n) pair_models[at].n = n;
+        memcpy(pair_models[at].m, (const void *)(uintptr_t)world, sizeof(float[16]) * (size_t)n);
+        return 1;
+    } else if (at >= 0 && pair_models[at].pair == pair && pair_models[at].n >= n) {
+        memcpy((void *)(uintptr_t)world, pair_models[at].m, sizeof(float[16]) * (size_t)n);
+        if (model == k.model) pair_poses_kept++;
+        return 2;
+    }
+    return -1;   // (a right frame with no pose kept from its left one)
+}
+
+// (debugging) SAVAGEWIND_VR_TRACE_LINK=1: each calc of Link and of the models on him, a line each - the game frame (the
+// skeleton's count), the pair's eye, the root, what the pair did (1 kept, 2 drawn from the left frame, -1 none kept,
+// -2 too far from him) and first person / the arms / the body's turn
+static void trace_model(uint64_t model, int pp) {
+    static int on = -1;
+    if (on < 0) on = getenv("SAVAGEWIND_VR_TRACE_LINK") && *getenv("SAVAGEWIND_VR_TRACE_LINK") == '1';
+    if (!on || !vr_world_view()) return;
+    const char *name = model == k.model ? "Link" : fmdl_name(rd64(model + 0xe0));
+    if (!name || (model != k.model && strncmp(name, "Armor_", 6) && strncmp(name, "Weapon_", 7))) return;
+    uint64_t skel = rd64(model + 0x118);
+    if (!GUEST_OK(skel)) return;
+    uint64_t world = rd64(skel + 0x20);
+    if (!GUEST_OK(world)) return;
+    extern int vr_frame_eye_peek(uint64_t *pair);
+    uint64_t pair = 0;
+    int eye = vr_frame_eye_peek(&pair);
+    double lp[3] = {0};
+    control_cell_get(&control_cell_player_pos, lp);
+    const float *r = bone_m(world, 0);
+    uint32_t mf = 0;
+    vr_player_flags(&mf);
+    LOG("[vr-link] flags %x %llu eye %d pair %llu %s %llx root %.3f %.3f %.3f rel %.3f %.3f %.3f pp %d fp %d arms %d %d body %d "
+        "%.1f\n", mf, (unsigned long long)k.frames, eye, (unsigned long long)pair, name, (unsigned long long)model, r[12], r[13],
+        r[14], r[12] - lp[0], r[13] - lp[1], r[14] - lp[2], pp, vr_first_person_now(), k.arm[0].ok, k.arm[1].ok, k.body_ok,
+        k.body_ok ? k.body_turned * 57.29578f : 0.0f);
+}
+
+static void skel_calc(uint64_t model) {
     if (k.hide < 0) {
         const char *e = getenv("SAVAGEWIND_VR_HIDE_HEAD"), *a = getenv("SAVAGEWIND_VR_ARMS"),
                    *l = getenv("SAVAGEWIND_VR_LOG_ARMS");
@@ -647,7 +959,7 @@ void vr_skel_calc(uint64_t model) {
     // first person in play only: not in menus (the inventory shows Link as he is), not in third person or an event on
     // its own camera
     bool fp = vr_enabled() && vr_world_view() && vr_first_person_now();
-    bool hide = k.hide == 1 || (k.hide == 2 && fp), arms = k.arms && fp && !vr_event_anim_hands() &&   // (an event may leave his hands to its animation)
+    bool hide = vr_head_mode == 0 ? false : k.hide == 1 || (k.hide == 2 && fp), arms = k.arms && fp && !vr_event_anim_hands() &&   // (an event may leave his hands to its animation)
                                                        !vr_rune_aiming_now();   // (Magnesis takes its target with his hand as the game holds it)
     if (!hide && !arms && !vr_enabled()) return;   // (in VR the weapons are watched even when nothing is changed)
     uint64_t skel = rd64(model + 0x118);
@@ -709,6 +1021,9 @@ void vr_skel_calc(uint64_t model) {
         if (arms) {
             for (int side = 0; side < 2; side++) solve_arm(world, s, side);
             apply_arms(world, s);
+            for (int side = 0; side < 2; side++)
+                if (s->wrist[side] >= 0) k.wrist_final[side] = vr_bm_pos(bone_m(world, s->wrist[side]));
+            k.wrist_final_frame = k.frames;
             if ((k.arm[0].ok || k.arm[1].ok) && !k.said_arms) LOG("[vr] Link's arms follow the controllers\n"), k.said_arms = true;
             if (k.log_arms > 0 && k.frames % (uint64_t)k.log_arms == 0)
                 LOG("[vr-arms] left %s %.3f m, right %s %.3f m from the target (wrist bend %.0f / %.0f deg, forearm "
@@ -733,8 +1048,13 @@ void vr_skel_calc(uint64_t model) {
             }
         }
         if (hide) {
-            hide_head(world, s, false);
-            if (!k.said_head) LOG("[vr] Link's head hidden (first person)\n"), k.said_head = true;
+            bool mats = head_by_materials(model, true, false);
+            if (!mats) hide_head(world, s, false);
+            if (!k.said_head)
+                LOG("[vr] Link's head hidden (first person; %s)\n", mats ? "its materials out of the views, its shadow kept"
+                                                                         : "its bones squeezed"), k.said_head = true;
+        } else {
+            head_by_materials(model, false, false);
         }
         k.frames++;
         return;
@@ -855,17 +1175,25 @@ void vr_skel_calc(uint64_t model) {
             in_hand = true;
             break;
         }
-        if (!in_hand && arms) body_turn_other(world, skel);   // (on his back, his hip: turned with his body)
+        if (!in_hand && arms) body_turn_other(world, skel, n);   // (on his back, his hip: turned with his body)
         return;
     }
     if (strncmp(n, "Armor_", 6)) return;
     size_t len = strlen(n);
     bool head_armor = (len > 5 && !strcmp(n + len - 5, "_Head")) || strstr(n, "_Extra_");
     const skel_info *s = info_of(skel, false);
-    if (hide && head_armor) hide_head(world, s, true);
-    else if (arms) {
-        body_turn_other(world, skel);   // (his body's turn first, then the arms' as on him)
+    if (hide && head_armor) {
+        if (!head_by_materials(model, true, true)) hide_head(world, s, true);
+    } else if ((!head_armor || (head_by_materials(model, false, true), true)) && arms) {   // (a head armor shown again)
+        body_turn_other(world, skel, n);   // (his body's turn first, then the arms' as on him)
         apply_arms(world, s);           // (sleeves and gloves follow the arms)
+        for (int side = 0; side < 2; side++) {
+            if (s->wrist[side] < 0 || !k.arm[side].ok || k.wrist_final_frame + 2 < k.frames) continue;
+            float d = vr_v3_len(vr_v3_sub(vr_bm_pos(bone_m(world, s->wrist[side])), k.wrist_final[side]));
+            k.armor_off = d, k.armor_checks++;
+            if (d > k.armor_off_max) k.armor_off_max = d;
+            if (d > 0.03f) k.armor_off_n++;
+        }
     }
 }
 
@@ -874,8 +1202,11 @@ void vr_skel_calc(uint64_t model) {
 // An arrow leaving the bow (rt_arrow_aim, main+0x931590): its AI has just made the way it flies, from where the arrow
 // is to the shooter's aim point (the camera's line for the player). In first person, for an arrow at Link (his shots),
 // that way becomes the line from the string hand through the bow hand, and the aim point moves onto it. SAVAGEWIND_VR_BOW_AIM=head keeps the game's.
-static uint64_t arrows_aimed;
+static uint64_t arrows_aimed, side_arrows_aimed;
 uint64_t vr_arrows_aimed(void) { return arrows_aimed; }
+uint64_t vr_side_arrows_aimed(void) { return side_arrows_aimed; }
+// the last shot's turn, from the way the game aimed it to the hands' (a multi-shot bow's other arrows get the same)
+static struct { vr_quat turn; uint64_t ns; } last_shot;
 
 void vr_arrow_aim(float *dir, const float *origin, float *target) {
     static int log = -1;
@@ -897,6 +1228,8 @@ void vr_arrow_aim(float *dir, const float *origin, float *target) {
     vr_vec3 d = vr_v3_sub(wb.p, ws.p);
     if (vr_v3_len(d) < 0.08f) d = vr_quat_rotate(wb.q, vr_v3(0, 0, -1));   // hands together: where the bow points
     d = vr_v3_normalize(d);
+    last_shot.turn = vr_quat_between(vr_v3_normalize(vr_v3(dir[0], dir[1], dir[2])), d);
+    last_shot.ns = plat_now_ns();
     dir[0] = d.x, dir[1] = d.y, dir[2] = d.z;
     // the aim point the arrow then flies at: as far away as the game's, on the new line
     float far = vr_v3_len(vr_v3_sub(vr_v3(target[0], target[1], target[2]), o));
@@ -905,6 +1238,37 @@ void vr_arrow_aim(float *dir, const float *origin, float *target) {
     target[0] = t.x, target[1] = t.y, target[2] = t.z;
     arrows_aimed++;
     if (log) fprintf(stderr, "[vr-arrow] aimed by hand: %.3f %.3f %.3f\n", d.x, d.y, d.z);
+}
+
+// A multi-shot bow's other arrows (a Lynel bow's three: rt_arrow_aim_side, main+0x92cfbc): their own shoot step aims
+// each at the game's aim point turned by the bow's spread (3 deg), so they flew where the head looked while the main
+// arrow went along the bow (2026-11-27). Each gets the main arrow's turn (the game's aim to the hands'), the spread kept
+// about the bow's line; the same arrows only (near Link, his shot, the main one aimed in the last second).
+void vr_arrow_aim_side(uint64_t actor, float *dir, float *target) {
+    static int log = -1;
+    if (log < 0) log = getenv("SAVAGEWIND_VR_LOG_ARROWS") != NULL;
+    double lp[3];
+    if (!GUEST_OK(actor) || vr_opt(VR_OPT_BOW_AIM) != 0 || !vr_first_person_now() ||
+        !control_cell_get(&control_cell_player_pos, lp))
+        return;
+    bool own = *(const uint8_t *)(uintptr_t)(actor + 0xc79);   // (its start its own, not the actor's place)
+    const float *op = (const float *)(uintptr_t)(actor + (own ? 0xc30 : 0x3a4));
+    vr_vec3 o = own ? vr_v3(op[0], op[1], op[2]) : vr_v3(op[0], op[4], op[8]);   // (a 3x4 row-major matrix's column)
+    float near = vr_v3_len(vr_v3_sub(o, vr_v3((float)lp[0], (float)lp[1] + 1.2f, (float)lp[2])));
+    uint64_t now = plat_now_ns();
+    if (log)
+        fprintf(stderr, "[vr-arrow] other arrow from %.2f %.2f %.2f (%.2f m from Link) dir %.3f %.3f %.3f, the main one "
+                "%.2f s before\n", o.x, o.y, o.z, near, dir[0], dir[1], dir[2],
+                last_shot.ns ? (now - last_shot.ns) / 1e9 : -1.0);
+    if (!(near < 3.0f) || !last_shot.ns || now - last_shot.ns > 1000000000ull) return;
+    vr_vec3 d = vr_v3_normalize(vr_quat_rotate(last_shot.turn, vr_v3(dir[0], dir[1], dir[2])));
+    dir[0] = d.x, dir[1] = d.y, dir[2] = d.z;
+    float far = vr_v3_len(vr_v3_sub(vr_v3(target[0], target[1], target[2]), o));
+    if (!(far > 5.0f && far < 2000.0f)) far = 100.0f;
+    vr_vec3 t = vr_v3_add(o, vr_v3_scale(d, far));
+    target[0] = t.x, target[1] = t.y, target[2] = t.z;
+    side_arrows_aimed++;
+    if (log) fprintf(stderr, "[vr-arrow] other arrow turned with the main one: %.3f %.3f %.3f\n", d.x, d.y, d.z);
 }
 
 // The arc the arrow about to go would fly (BetterVR draws it while the bow is drawn): LOCAL space points (metres), from
@@ -1042,8 +1406,11 @@ void vr_weapon_bind(uint64_t actor) {
 // a full swing) and the shield break power 2 (trees are cut); after it, off. SAVAGEWIND_VR_SWING_HITS=0: the game's
 // attacks only.
 bool vr_swing(float *power, uint32_t *id);   // vr_input.c
-static struct { uint64_t armed, actor; uint32_t id; bool on; } sw;
+static struct { uint64_t armed, actor, sensor_steps; uint32_t id; bool on; } sw;
 uint64_t vr_swing_hits(void) { return sw.armed; }
+// (tests) the attack steps of the held melee weapon that found its sensor in use (+ 0xd09, set by the step before): a
+// count, so a test polling every ~0.2 s still sees a cut's half second of it (one poll in four missed it, 2026-12-16)
+uint64_t vr_swing_sensor_steps(void) { return sw.sensor_steps; }
 
 void vr_weapon_attack(uint64_t weapon) {
     int en = vr_opt_on(VR_OPT_SWING_HITS);
@@ -1056,6 +1423,7 @@ void vr_weapon_attack(uint64_t weapon) {
         return;
     }
     uint8_t *w = (uint8_t *)(uintptr_t)weapon;
+    if (w[0xd09]) sw.sensor_steps++;
     float power = 0;
     uint32_t id = 0;
     bool swinging = vr_swing(&power, &id);

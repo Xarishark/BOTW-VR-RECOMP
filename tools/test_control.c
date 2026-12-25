@@ -12,9 +12,20 @@
 
 // ---- stubs for what control.c takes from the rest of the runtime
 uint64_t plat_now_ns(void) { return 1; }
-void rt_fatal_trace(void) { abort(); }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
 void control_game_frame(uint64_t frame) { (void)frame; }
 void control_place_frame(void) {}
+void ach_cheat_used(void) {}
+void bench_frame(void) {}
+bool bench_active(void) { return false; }
+void control_tp_frame(void) {}
+void control_settings_live(void) {}  // (control_settings.c: savagewind.ini read again when changed, BOTW VR)
+bool assists_no_fall_damage_enabled(void) { return false; }
+bool control_tp_link_pos(float pos[3]) { (void)pos; return false; }
+int control_cell_player_fall_top, control_cell_player_fall_top2;
+void control_cell_set(const void *c, const void *v) { (void)c; (void)v; }
 
 static int failures, checks;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
