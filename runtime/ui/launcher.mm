@@ -1541,8 +1541,9 @@ done:
             snprintf(g_settings.game_files_dir, sizeof g_settings.game_files_dir, "%s", g_root == RT_GAME_DIR_DEFAULT ? "" : g_root.c_str());
             settings_save();
             // The old copy goes, only if it is Savage Wind's own: never a source checkout's extracted/, nor a folder
-            // the player chose to set up from (a portable extracted/ that is their only one, #590)
-            bool ours = old_root != RT_GAME_DIR_DEFAULT || post_update_shipped();
+            // the player chose to set up from (a portable extracted/ that is their only one, #590). In RecompLauncher's
+            // folder ({data}) extracted/ is always Savage Wind's own
+            bool ours = old_root != RT_GAME_DIR_DEFAULT || post_update_shipped() || plat_launcher_data();
             if (ours && (from_old || !path_inside(src, old_root))) {
                 bool ok = rt_remove_game_files(old_root.c_str());
                 fprintf(stderr, "[launcher] old copy of the game files in %s: %s\n", old_root.c_str(), ok ? "deleted" : "not deleted");
