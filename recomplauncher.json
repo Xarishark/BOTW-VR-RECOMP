@@ -3,11 +3,14 @@
   "format": 1,
   "name": "BOTW VR Recomp",
   "repo": "guideahon/BOTW-VR-RECOMP",
-  "game": {
-    "kind": "folder",
-    "label": "Your own extracted copy of The Legend of Zelda: Breath of the Wild, version 1.9.0: the folder with exefs and romfs (and the DLC folders aoc1 and aoc2, if you have them).",
-    "check": { "file": "exefs/main" }
-  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own extracted copy of The Legend of Zelda: Breath of the Wild, version 1.9.0: the folder with exefs and romfs (and the DLC folders aoc1 and aoc2, if you have them).",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "exefs/main" }
+    }
+  ],
   "start": {
     "program": ["savagewind.exe", "BOTW-VR.AppImage"],
     "args": ["--game"],
@@ -15,7 +18,7 @@
   },
   "prepare": {
     "program": ["savagewind.exe", "BOTW-VR.AppImage"],
-    "args": ["--prepare", "--game={game}"],
+    "args": ["--prepare", "--game={input:game}"],
     "label": "Copying your game files and building the game code",
     "done": ["{data}/game-files.txt"],
     "keeps_copy": true
@@ -28,9 +31,6 @@
     }
   ],
   "saves": [
-    "{data}/save",
-    "{data}/save-profiles",
-    "{data}/save_profile.txt",
     "{data}/save",
     "{data}/save-profiles",
     "{data}/save_profile.txt"
